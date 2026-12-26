@@ -69,7 +69,7 @@ ClosedHandCursor = const(Qt, "ClosedHandCursor")
 # --- QtGui ----------------------------------------------------------------
 Format_ARGB32 = const(QtGui.QImage, "Format_ARGB32")
 Format_RGBA8888 = const(QtGui.QImage, "Format_RGBA8888")
-QPixmap = const(QtGui.QPixmap, "QPixmap")
+QPixmap = QtGui.QPixmap
 Antialiasing = const(QtGui.QPainter, "Antialiasing")
 SmoothPixmap = const(QtGui.QPainter, "SmoothPixmapTransform")
 
