@@ -54,6 +54,22 @@ The bundled figure has no finger bones, so grip presets need a rig that
 includes fingers (see `has_fingers`). When present, the Hands tab offers
 Open / Relax / Fist / Point / Pinch presets and a curl slider.
 
+## Performance
+All the vertex maths and the rasteriser use numpy when Krita's Python has it,
+and fall back to plain Python when it does not (no numpy: usable, but a dense
+mesh will crawl). On top of that:
+
+- the preview resolution adapts: it drops while you drag a joint and climbs back
+  when you let go, staying inside a ~30 ms frame budget;
+- sub-pixel triangles are skipped while dragging, which is invisible at preview
+  size but saves a lot on dense meshes;
+- an idle frame is rendered at up to 400 px, an export at whatever size you pick.
+
+Measured here (bundled figure, 2.5k verts / 5.2k tris): ~13 ms per drag frame,
+~40 ms for the settled 400 px frame. A 31k-triangle mesh drags at ~60 ms per
+frame; for rigs that dense the next win would be decimating the mesh for the
+preview only, which is not done yet.
+
 ## Camera and body
 - Camera tab: yaw, pitch, zoom, lens (field of view). Camera is part of saved
   poses.

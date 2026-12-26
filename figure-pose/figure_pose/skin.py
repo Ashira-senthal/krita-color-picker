@@ -4,7 +4,7 @@ Given a Rig and a pose, produce world-space triangles ready for the rasterizer.
 Everything is flat lists of tuples so the per-vertex inner loop stays readable
 and reasonably quick without numpy.
 """
-from . import linalg
+from . import accel, linalg
 
 
 def prune_weights(model, max_hops=2, min_weight=0.02):
@@ -89,6 +89,123 @@ def _normal_matrices(affines):
 
 
 def build_geometry(rig, pose=None, props=None):
+    """World-space (positions, normals, triangles) for one pose.
+
+    Uses numpy for the vertex maths when it is available - it is the difference
+    between a few milliseconds and a tenth of a second on a dense rig - and
+    falls back to the plain-Python loop otherwise.
+    """
+    if accel.available():
+        return _build_geometry_np(rig, pose, props)
+    return _build_geometry_py(rig, pose, props)
+
+
+def _prim_arrays(prim):
+    """Cache a primitive's vertex data as float32 numpy arrays (built once)."""
+    got = prim.get("_arrays")
+    if got is None:
+        np = accel.np
+        got = (np.asarray(prim["pos"], dtype=np.float32),
+               (np.asarray(prim["normal"], dtype=np.float32)
+                if prim.get("normal") else None),
+               (np.asarray(prim["joints"], dtype=np.int32)
+                if prim.get("joints") else None),
+               (np.asarray(prim["weights"], dtype=np.float32)
+                if prim.get("weights") else None),
+               np.asarray(prim["idx"], dtype=np.int32).reshape(-1, 3))
+        prim["_arrays"] = got
+    return got
+
+
+def _build_geometry_np(rig, pose=None, props=None):
+    np = accel.np
+    model = rig.model
+    globals_ = rig.globals(pose, props)
+    skin_cache = {}
+
+    def per_skin(index):
+        got = skin_cache.get(index)
+        if got is None:
+            affines = rig.affines_from(globals_, index)
+            got = (np.asarray(affines, dtype=np.float32).reshape(-1, 12)
+                   if affines else None,
+                   np.asarray(_normal_matrices(affines), dtype=np.float32)
+                   .reshape(-1, 9) if affines else None)
+            skin_cache[index] = got
+        return got
+
+    out_pos, out_nrm, out_tris = [], [], []
+    offset = 0
+
+    for mn in model["mesh_nodes"]:
+        node = mn["node"]
+        skin_index = mn["skin"]
+        world = globals_.get(node, linalg.IDENTITY4)
+        rigid = linalg.mul4(world, linalg.inv4(rig.bind_global.get(node, linalg.IDENTITY4)))
+        RM = np.asarray(rigid[:9], dtype=np.float32).reshape(3, 3)
+        RT = np.asarray(rigid[9:12], dtype=np.float32)
+        rigid_n = np.asarray(_normal_matrices([linalg.affine12(rigid)])[0],
+                             dtype=np.float32).reshape(3, 3)
+
+        for prim_i in model["meshes_by_index"][mn["mesh_index"]]:
+            prim = model["meshes"][prim_i]
+            P, Pn, J, W, _T = _prim_arrays(prim)
+            skinned = bool(skin_index is not None and J is not None and W is not None
+                           and rig.has_skin
+                           and 0 <= skin_index < len(rig.skins))
+            if skinned:
+                affines, nmats = per_skin(skin_index)
+                wsum = W.sum(axis=1)
+                zero = wsum < 1e-5
+                if zero.any():
+                    W = np.array(W, copy=True)
+                    W[zero, 0] = 1.0
+                    wsum = np.where(zero, 1.0, wsum)
+                R = affines[J]                       # (V, 4, 12)
+                M = R[..., :9].reshape(-1, 4, 3, 3)
+                T = R[..., 9:12]
+                P4 = np.broadcast_to(P[:, None, :], (P.shape[0], 4, 3))
+                moved = np.einsum("vkij,vkj->vki", M, P4) + T
+                pos = (moved * W[..., None]).sum(axis=1) / wsum[:, None]
+                if Pn is not None:
+                    Mn = nmats[J].reshape(-1, 4, 3, 3)
+                    V4 = np.broadcast_to(Pn[:, None, :], (Pn.shape[0], 4, 3))
+                    nn = np.einsum("vkij,vkj->vki", Mn, V4)
+                    nrm = (nn * W[..., None]).sum(axis=1)
+                else:
+                    nrm = np.zeros_like(P)
+                if zero.any():                        # rest on the node transform
+                    pos[zero] = P[zero] @ RM.T + RT
+                    if Pn is not None:
+                        nrm[zero] = Pn[zero] @ rigid_n.T
+                if Pn is not None:
+                    lens = np.linalg.norm(nrm, axis=1)
+                    lens[lens < 1e-12] = 1.0
+                    nrm = nrm / lens[:, None]
+            else:
+                pos = P @ RM.T + RT
+                if Pn is not None:
+                    nrm = Pn @ rigid_n.T
+                    lens = np.linalg.norm(nrm, axis=1)
+                    lens[lens < 1e-12] = 1.0
+                    nrm = nrm / lens[:, None]
+                else:
+                    nrm = np.zeros_like(P)
+
+            tri = _prim_arrays(prim)[4] + np.int32(offset)
+            out_pos.append(pos)
+            out_nrm.append(nrm)
+            out_tris.append(tri)
+            offset += len(P)
+
+    if not out_pos:
+        empty = np.zeros((0, 3))
+        return empty, empty, np.zeros((0, 3), dtype=np.int64)
+    return (np.concatenate(out_pos), np.concatenate(out_nrm),
+            np.concatenate(out_tris))
+
+
+def _build_geometry_py(rig, pose=None, props=None):
     model = rig.model
     globals_ = rig.globals(pose, props)
     skinned_cache = {}

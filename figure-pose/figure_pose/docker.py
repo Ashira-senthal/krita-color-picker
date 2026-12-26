@@ -15,6 +15,7 @@ a few tens of milliseconds on a normal desktop, and a coarse frame is used
 while dragging so the handle stays under the cursor.
 """
 import os
+import time
 import traceback
 
 from krita import DockWidget, Krita
@@ -32,7 +33,10 @@ from .qtcompat import (
 
 PREVIEW = 400          # render size of a settled frame
 DRAG_PREVIEW = 240     # render size while a handle is dragged
+MIN_PREVIEW = 140      # never drop below this while dragging
 HANDLE_RADIUS = 12.0   # grab radius in widget pixels
+DRAG_MIN_AREA = 0.35   # skip triangles this small (px^2) while dragging
+FRAME_BUDGET = 0.030   # aim for this long per drag frame, in seconds
 
 GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 
@@ -252,6 +256,10 @@ class PoseDocker(DockWidget):
 
         self._screens = {}
         self._frame_size = PREVIEW
+        self._drag_size = DRAG_PREVIEW
+        self._settle_size = PREVIEW
+        self._last_render = 0.0
+        self._last_sync = 0.0
         self._dragging = False
         self._plane_point = None
         self._plane_normal = (0.0, 0.0, -1.0)
@@ -616,15 +624,32 @@ class PoseDocker(DockWidget):
     def _render(self):
         if not self.rig:
             return
-        size = DRAG_PREVIEW if self._dragging else PREVIEW
+        size = int(self._drag_size if self._dragging else self._settle_size)
+        min_area = DRAG_MIN_AREA if self._dragging else 0.0
+        started = time.time()
         try:
             view = self._view(size)
             buf, covered, screens = render.render(
-                self.rig, self.pose, self.props, view, size, mode=self.mode())
+                self.rig, self.pose, self.props, view, size, mode=self.mode(),
+                min_area=min_area)
         except Exception:
             self._say("Render failed: " + traceback.format_exc(limit=2)
                       .replace("\n", " ")[:300])
             return
+        self._last_render = time.time() - started
+        if self._dragging:
+            # keep the preview inside the frame budget by trading resolution
+            if self._last_render > FRAME_BUDGET * 1.6 and self._drag_size > MIN_PREVIEW:
+                self._drag_size = max(MIN_PREVIEW, int(self._drag_size * 0.75))
+            elif self._last_render < FRAME_BUDGET * 0.6 and self._drag_size < DRAG_PREVIEW:
+                self._drag_size = min(DRAG_PREVIEW, int(self._drag_size / 0.85))
+        else:
+            # a dense rig takes longer than a drag frame to finish; keep the
+            # settled picture a little smaller rather than freezing the UI
+            if self._last_render > 0.12 and self._settle_size > 280:
+                self._settle_size = max(280, int(self._settle_size * 0.8))
+            elif self._last_render < 0.03 and self._settle_size < PREVIEW:
+                self._settle_size = min(PREVIEW, int(self._settle_size / 0.9))
         self._frame_size = size
         self._screens = screens
         pixmap = QPixmap.fromImage(_bgra_to_qimage(buf, size))
@@ -676,7 +701,10 @@ class PoseDocker(DockWidget):
         if touched and self.ik_clamp:
             self.rig.clamp_pose(self.pose, set(touched))
         self._schedule()
-        self._sync_sliders()
+        now = time.time()
+        if now - self._last_sync > 0.12:      # slider updates are not free
+            self._last_sync = now
+            self._sync_sliders()
 
     def end_drag(self):
         self._dragging = False

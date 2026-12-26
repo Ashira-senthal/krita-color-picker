@@ -352,9 +352,11 @@ class Rig(object):
         try:
             from .skin import build_geometry
             pts, _, _ = build_geometry(self, None, props)
+            if hasattr(pts, "tolist"):       # numpy fast path returns arrays
+                pts = pts.tolist()
         except Exception:
             pts = []
-        if pts:
+        if len(pts):
             lo = [min(p[i] for p in pts) for i in range(3)]
             hi = [max(p[i] for p in pts) for i in range(3)]
             center = tuple((lo[i] + hi[i]) * 0.5 for i in range(3))

@@ -90,17 +90,21 @@ def _unproject(inv, ndcx, ndcy, ndcz):
     return (x / w, y / w, z / w)
 
 
-def render(rig, pose, props, view, size, mode="shaded", light=(0.35, 0.55, 0.75)):
+def render(rig, pose, props, view, size, mode="shaded",
+           light=(0.35, 0.55, 0.75), min_area=0.0):
     """Render one frame.
 
     Returns (bgra_bytes, covered_pixels, screens) where screens maps joint name
-    -> (x, y, depth) so the docker can draw grab handles on top.
+    -> (x, y, depth) so the docker can draw grab handles on top.  min_area
+    drops triangles smaller than that many pixels: a preview-only trick that
+    keeps a dense mesh interactive while dragging.
     """
     positions, normals, tris = build_geometry(rig, pose, props)
-    if not positions:
+    if len(positions) == 0 or len(tris) == 0:
         return bytes(size * size * 4), 0, {}
     buf, covered = rasterize(positions, normals, tris, view.clip, size,
-                             view.eye, light=light, mode=mode)
+                             view.eye, light=light, mode=mode,
+                             min_area=min_area)
     worlds = rig.joint_worlds(pose, props)
     screens = {}
     for name, p in worlds.items():
