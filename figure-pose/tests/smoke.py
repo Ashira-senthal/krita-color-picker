@@ -126,6 +126,20 @@ m.ManagedColor = object
 sys.modules["krita"] = m
 
 from figure_pose import docker  # noqa: E402
+from figure_pose import canvas  # noqa: E402
+from figure_pose.qtcompat import QtCore  # noqa: E402
+
+# canvas placement: image pixels -> canvas widget pixels, and back
+tf = canvas.image_transform(QtCore.QPointF(200.0, 150.0), 2.0,
+                            QtCore.QPointF(100.0, 100.0))
+on_screen = tf.map(QtCore.QPointF(110.0, 120.0))
+assert abs(on_screen.x() - 220.0) < 1e-6, on_screen
+assert abs(on_screen.y() - 190.0) < 1e-6, on_screen
+back, ok = tf.inverted()
+assert ok
+restored = back.map(on_screen)
+assert abs(restored.x() - 110.0) < 1e-6 and abs(restored.y() - 120.0) < 1e-6
+assert canvas.HANDLE_RADIUS > 0 and canvas.TICK_MS > 0
 
 # Construction needs a QApplication; this environment can't create one
 # (offscreen platform unavailable), so we only verify the module imports and

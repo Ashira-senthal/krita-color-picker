@@ -49,6 +49,29 @@ use it as a pivot.
 - Use the X/Y/Z sliders for precise edits; **Reset joint** / **Reset pose**.
 - **Mirror L<->R** mirrors the pose across the body.
 
+## Posing on the canvas itself
+Canvas tab > **Show on the canvas, pose there** (on by default), then pick the
+**Select Shapes** tool with `V`.  The figure is drawn straight over the canvas at
+the place and size a *Send to layer* would use, and you pose it there:
+
+- drag a dot to pose that joint,
+- drag the empty part of the figure to orbit, right/middle drag to pan, wheel to
+  zoom, double-click to reset the view,
+- switch to any paint tool and it disappears again: nothing is eaten, the canvas
+  behaves exactly as before while you draw.
+
+The docker and the on-canvas figure share one pose, camera and body, so you can
+pose on the canvas and use the sliders for the fine work.
+
+Limits, all of which fall back to the docker:
+
+- Krita 6 only (`Canvas.preferredCenter()`); on Krita 5 the docker is the only
+  preview.
+- The on-canvas figure hides while the canvas is rotated or mirrored, because a
+  wrong rotation guess would put the handles somewhere they are not.
+- Joint dots are drawn on the canvas but not into the document: nothing is added
+  to your image until you press *Send to layer*.
+
 ## Hands
 The bundled figure has no finger bones, so grip presets need a rig that
 includes fingers (see `has_fingers`). When present, the Hands tab offers

@@ -275,6 +275,8 @@ class PoseDocker(DockWidget):
         self._timer = None
         self._undo = []
         self._loading_ui = False
+        self._serial = 0            # bumped on every state change
+        self.canvas_preview = None
 
         self.store = presets.PresetStore()
 
@@ -325,7 +327,30 @@ class PoseDocker(DockWidget):
 
         self._update_enabled()
         self._install_shortcuts()
+        self._start_canvas_preview()
         QtCore.QTimer.singleShot(0, self._autoload)
+
+    # ------------------------------------------------------------------
+    def _start_canvas_preview(self):
+        """Draw the figure on the canvas itself, when Krita allows it."""
+        try:
+            from .canvas import CanvasPreview
+        except Exception:
+            self.canvas_preview = None
+            self._say("Docker ready; the on-canvas preview is unavailable here.")
+            return
+        try:
+            self.canvas_preview = CanvasPreview(self)
+            self.canvas_preview.set_enabled(self.on_canvas.isChecked())
+        except Exception:
+            self.canvas_preview = None
+            self._say("Canvas preview failed: " + traceback.format_exc(limit=2)
+                      .replace("\n", " ")[:240])
+
+    def _on_canvas_toggle(self, on):
+        preview = getattr(self, "canvas_preview", None)
+        if preview is not None:
+            preview.set_enabled(bool(on))
 
     # ------------------------------------------------------------------
     # construction helpers
@@ -517,11 +542,20 @@ class PoseDocker(DockWidget):
         self.newdoc_btn.clicked.connect(self.export_new_document)
         grid.addWidget(self.newdoc_btn, 4, 0, 1, 2)
 
+        self.on_canvas = QtWidgets.QCheckBox("Show on the canvas, pose there")
+        self.on_canvas.setChecked(True)
+        self.on_canvas.setToolTip(
+            "Draws the figure over the canvas while the Select Shapes tool is "
+            "active: drag a dot on the canvas to pose it, drag elsewhere to "
+            "orbit. Any other tool hides it so you can paint normally.")
+        self.on_canvas.toggled.connect(self._on_canvas_toggle)
+        grid.addWidget(self.on_canvas, 5, 0, 1, 2)
+
         hint = QtWidgets.QLabel("The reference lands on its own layer, centred. "
                                 "Paint on a layer above it.")
         hint.setWordWrap(True)
-        grid.addWidget(hint, 5, 0, 1, 2)
-        grid.setRowStretch(6, 1)
+        grid.addWidget(hint, 6, 0, 1, 2)
+        grid.setRowStretch(7, 1)
         return page
 
     def _install_shortcuts(self):
@@ -643,6 +677,7 @@ class PoseDocker(DockWidget):
         return "silhouette" if self.mode_combo.currentIndex() == 1 else "shaded"
 
     def _schedule(self):
+        self._serial += 1          # the on-canvas preview watches this
         if self._timer is None:
             self._timer = QtCore.QTimer(self)
             self._timer.setSingleShot(True)
@@ -721,10 +756,10 @@ class PoseDocker(DockWidget):
         self._dragging = True
         self._schedule()
 
-    def drag_to(self, ix, iy):
+    def drag_to(self, ix, iy, size=None):
         if not self.rig or not self.current_joint:
             return
-        size = self._frame_size
+        size = int(size or self._frame_size)
         view = self._view(size)
         target = None
         if view:
