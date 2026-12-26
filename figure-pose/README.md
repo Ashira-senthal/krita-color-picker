@@ -69,12 +69,18 @@ mesh will crawl). On top of that:
 
 Measured here:
 
-| model | preview | drag frame | settled frame |
-|---|---|---|---|
-| bundled, 5.2k tris | 5.2k | ~13 ms | ~40 ms |
-| 108k-triangle rig | 10.7k | ~21 ms | ~47 ms |
+Drag frames always use a coarse copy (~5k triangles) at ~240 px, so their
+cost does not grow with the model: a 1M-triangle figure previews with the same
+triangle budget as a 20k one. Releasing the joint re-renders with a finer copy
+(~11-14k triangles) at up to 400 px; export always uses the full mesh.
 
-An export at 1024 px from the 108k mesh takes ~0.3 s.
+| model | drag frame | settled frame |
+|---|---|---|
+| bundled, 5.2k tris | ~13 ms | ~40 ms |
+| 108k-triangle rig | ~10 ms | ~31 ms |
+
+An export at 1024 px from the 108k mesh takes ~0.3 s, and the preview copies
+cost about 0.6 s once per load.
 
 ## Camera and body
 - Camera tab: yaw, pitch, zoom, lens (field of view). Camera is part of saved

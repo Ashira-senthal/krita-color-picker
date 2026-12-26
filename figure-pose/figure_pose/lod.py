@@ -153,7 +153,7 @@ def _bounds(model):
     return lo, max(diag, 1e-6)
 
 
-def build_preview(model, target_tris=11000, max_rounds=4):
+def build_preview(model, target_tris=11000, max_rounds=3):
     """A decimated copy of *model* for preview rendering, or None if it is light."""
     total = sum(len(p["idx"]) for p in model["meshes"])
     if total <= target_tris * 1.25:
@@ -178,9 +178,13 @@ def build_preview(model, target_tris=11000, max_rounds=4):
                                "weights": weights, "idx": idx})
                 ids.append(len(meshes) - 1)
             by_index.append(ids)
-        if sum(len(p["idx"]) for p in meshes) <= target_tris:
+        tris = sum(len(p["idx"]) for p in meshes)
+        if tris <= target_tris:
             break
-        cell *= 1.3
+        # triangle count falls off with the square of the cell size, so jump
+        # there in one step instead of creeping
+
+        cell *= max(1.3, min(4.0, (float(tris) / target_tris) ** 0.5))
 
     if not meshes:
         return None

@@ -315,18 +315,26 @@ class Rig(object):
             m = linalg.mul4(self.bind_global.get(p, linalg.IDENTITY4), m)
         return (m[3] * height, m[7] * height, m[11] * height)
 
-    def preview_rig(self):
-        """A decimated rig for the interactive preview (self if already light)."""
-        got = getattr(self, "_preview_rig", False)
+    def preview_rig(self, target_tris=12000):
+        """A decimated rig for the interactive preview (self if it is light).
+
+        Levels are cached per triangle budget, so the docker can drop to a very
+        coarse copy while a joint is dragged and come back up when it is
+        released without paying to rebuild them.
+        """
+        cache = getattr(self, "_preview_cache", None)
+        if cache is None:
+            cache = self._preview_cache = {}
+        got = cache.get(target_tris, False)
         if got is not False:
             return got or self
         try:
             from .lod import build_preview
-            preview_model = build_preview(self.model)
-            self._preview_rig = Rig(preview_model) if preview_model else None
+            preview_model = build_preview(self.model, target_tris=target_tris)
+            cache[target_tris] = Rig(preview_model) if preview_model else None
         except Exception:
-            self._preview_rig = None
-        return self._preview_rig or self
+            cache[target_tris] = None
+        return cache[target_tris] or self
 
     def globals(self, pose=None, props=None):
         return self._globals(pose, props)

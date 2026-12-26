@@ -37,6 +37,12 @@ MIN_PREVIEW = 140      # never drop below this while dragging
 HANDLE_RADIUS = 12.0   # grab radius in widget pixels
 DRAG_MIN_AREA = 0.35   # skip triangles this small (px^2) while dragging
 FRAME_BUDGET = 0.030   # aim for this long per drag frame, in seconds
+# Hard triangle ceilings, so the cost of a drag frame does not depend on how
+# dense the loaded model is: a 1M-triangle figure previews with the same few
+# thousand triangles as a 20k one.
+DRAG_TRIS = 5000
+SETTLE_TRIS = 14000
+MIN_SETTLE_TRIS = 4000
 
 GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 
@@ -258,6 +264,7 @@ class PoseDocker(DockWidget):
         self._frame_size = PREVIEW
         self._drag_size = DRAG_PREVIEW
         self._settle_size = PREVIEW
+        self._settle_tris = SETTLE_TRIS
         self._last_render = 0.0
         self._last_sync = 0.0
         self._dragging = False
@@ -569,6 +576,13 @@ class PoseDocker(DockWidget):
         self.heads_slider.setValue(int(round(max(4.0, min(10.0, rig.base_heads)) * 10)))
         self._loading_ui = False
         self._update_enabled()
+        # build the preview levels now: neither the first drag nor the settled
+        # frame should pay for decimating a dense mesh mid-gesture
+        if len(rig.model["meshes"]) and sum(len(m["idx"]) for m in rig.model["meshes"]) > DRAG_TRIS:
+            self._say("Preparing preview...")
+            QtWidgets.QApplication.instance().processEvents()
+            rig.preview_rig(DRAG_TRIS)
+            rig.preview_rig(self._settle_tris)
         self.reset_view()
         fingers = len(rig.finger_names)
         self._say("%s - %d joints, %d finger bones, %.1f heads tall"
@@ -629,7 +643,8 @@ class PoseDocker(DockWidget):
         # a dense rig is previewed through a decimated copy; the export uses the
         # full mesh.  Building that copy is a one-off, so it stays out of the
         # frame timing that drives the resolution ladder.
-        preview = self.rig.preview_rig()
+        preview = self.rig.preview_rig(DRAG_TRIS if self._dragging
+                                       else self._settle_tris)
         started = time.time()
         try:
             view = self._view(size)
@@ -650,6 +665,10 @@ class PoseDocker(DockWidget):
         else:
             # a dense rig takes longer than a drag frame to finish; keep the
             # settled picture a little smaller rather than freezing the UI
+            if self._last_render > 0.15 and self._settle_tris > MIN_SETTLE_TRIS:
+                self._settle_tris = max(MIN_SETTLE_TRIS, int(self._settle_tris * 0.6))
+            elif self._last_render < 0.06 and self._settle_tris < SETTLE_TRIS:
+                self._settle_tris = min(SETTLE_TRIS, int(self._settle_tris * 1.5))
             if self._last_render > 0.12 and self._settle_size > 280:
                 self._settle_size = max(280, int(self._settle_size * 0.8))
             elif self._last_render < 0.03 and self._settle_size < PREVIEW:
