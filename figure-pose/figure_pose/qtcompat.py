@@ -21,7 +21,6 @@ _GROUPS = (
     "FocusPolicy", "TextInteractionFlag", "ItemDataRole", "ScrollBarPolicy",
     "ToolButtonStyle", "CheckState", "ContextMenuPolicy", "CursorShape",
     "Key", "DropAction", "DialogCode",    "FillRule", "BrushStyle", "Policy",
-    "WidgetAttribute", "FocusReason",
 )
 
 
