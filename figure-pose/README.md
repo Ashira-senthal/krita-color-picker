@@ -28,14 +28,21 @@ Joint names do not need a particular convention: `hand.L`, `Hand_L`,
 `mixamorig:LeftHand` and `J_Bip_L_Hand` are all understood, and are grouped,
 mirrored and (for fingers) curled accordingly.
 
-Deformation quality comes from the rig's own skin weights. The bundled figure
-was auto-rigged from a base mesh, so heavy drags on the torso and shoulders can
-look rubbery; a rig that deforms cleanly in Blender or CSP will deform cleanly
-here too.
+Deformation quality comes from the rig's own skin weights. The bundled figure's
+auto-rig is broken - its thigh vertices are bound to the elbow - so it tears when
+an arm moves. It is a placeholder; a rig that deforms cleanly in Blender or CSP
+will deform cleanly here too.
 
 ## Posing
-- Drag a white dot on the figure to pose the limb (CCD inverse kinematics).
+- Drag a white dot to pose. The drag only turns bones inside the limb you
+grabbed, and never the hips, so the figure cannot tip over while you pose it.
   Hover a dot to see which joint it is.
+- Every joint has anatomical limits, applied as a swing-twist limit: the bone may
+point anywhere inside a cone from its rest direction, and may twist about its own
+length by a small amount. A knee stops at 150 degrees, a shoulder cone is 100,
+wrists 70, fingers 100, spine 30. The X/Y/Z sliders obey the same limits.
+- Dragging the hips does nothing; use the sliders for that, or lock a joint to
+use it as a pivot.
 - Drag empty space to orbit, right/middle drag to pan, wheel to zoom,
   double-click to reset the view.
 - **Lock** a joint to make it the pivot for dragging other parts.

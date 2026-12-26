@@ -135,12 +135,66 @@ def joint_group(name):
 
 GROUP_ORDER = ["Body", "Arm L", "Arm R", "Leg L", "Leg R", "Hands L", "Hands R", "Other"]
 
+# Joints that carry the whole figure.  They are never rotated by a drag: doing
+# so tips the entire model instead of the part you grabbed.
+ROOT_NAMES = ("hips", "pelvis", "root", "armature", "master", "cog")
+# Where a limb starts.  A drag chain stops here, so pulling a hand bends the
+# arm, never the torso.
+LIMB_ROOT_WORDS = ("shoulder", "clavicle", "upperarm", "upper_arm",
+                   "thigh", "upleg", "hip")
+
+# Active range of motion per joint, in degrees:
+#     (swing cone, twist min, twist max)
+# "Swing" is how far the bone may point away from its rest direction (a ball
+# joint like a shoulder is wide, a knee is a near-hinge); twist is rotation
+# about the bone's own length.  Limiting the two separately is the standard
+# swing-twist joint limit (theorangeduck.com/page/joint-limits).  Values are
+# the usual adult ranges of motion, rounded for posing, not for medicine.
+LIMITS = (
+    (("finger", "thumb", "index", "middle", "ring", "pinky"), (100.0, -12.0, 12.0)),
+    (("knee",), (150.0, -15.0, 15.0)),
+    (("elbow", "forearm"), (145.0, -80.0, 80.0)),
+    (("ankle", "foot", "toe"), (50.0, -25.0, 25.0)),
+    (("wrist", "hand", "palm"), (70.0, -50.0, 50.0)),
+    (("shoulder", "clavicle", "upperarm", "upper_arm"), (100.0, -75.0, 90.0)),
+    (("hip", "thigh", "upleg", "leg"), (110.0, -45.0, 45.0)),
+    (("neck",), (45.0, -45.0, 45.0)),
+    (("head",), (35.0, -50.0, 50.0)),
+    (("spine", "chest", "torso"), (30.0, -30.0, 30.0)),
+    (("hips", "pelvis"), (20.0, -20.0, 20.0)),
+)
+DEFAULT_LIMITS = (60.0, -30.0, 30.0)
+
+
+def limits_for(name):
+    """(swing, twist min, twist max) in degrees for a joint name."""
+    low = name.lower()
+    for words, limits in LIMITS:
+        if any(w in low for w in words):
+            return limits
+    return DEFAULT_LIMITS
+
+
+def is_root_joint(name):
+    tokens = [t.lower() for t in _tokens(name)]
+    return bool(tokens) and tokens[-1] in ROOT_NAMES
+
+
+def is_limb_root(name):
+    low = name.lower()
+    return any(w in low for w in LIMB_ROOT_WORDS)
+
 
 class Rig(object):
     """The posed skeleton of one loaded model."""
 
     def __init__(self, model):
         self.model = model
+        try:                       # tidy auto-rigged weights once per load
+            from .skin import prune_weights
+            prune_weights(model)
+        except Exception:
+            pass
         self.parent = dict(model["parent"])
         self.names = list(model["names"])
         self.count = len(self.names)
@@ -199,6 +253,7 @@ class Rig(object):
         self.head_height = head_h
         self.base_heads = max(1e-3, (hi[1] - lo[1]) / head_h)
 
+        self._twist_cache = {}
         self.finger_names = [n for n in self.joint_names if finger_of(n)]
         self.side_names = {"L": [n for n in self.joint_names if side_of(n) == "L"],
                            "R": [n for n in self.joint_names if side_of(n) == "R"]}
@@ -333,60 +388,148 @@ class Rig(object):
                 out.append(self.names[ni])
         return out
 
-    def solve_ik(self, pose, props, name, target, max_bones=2, locked=()):
-        """Rotate the bones above *name* so the joint lands on *target* (world).
-
-        A gizmo-free CCD pass: it only ever rotates joints, never translates, so
-        the figure stays standing on its own two feet.  Locked joints are pivots
-        and are skipped, and the chain stops at the first locked ancestor.
-        Returns the names whose pose actually changed.
-        """
-        if name not in self.node_of:
+    def _children_in_skin(self, name):
+        ni = self.node_of.get(name)
+        if ni is None:
             return []
+        joints = set(self.joint_nodes)
+        return [c for c, p in self.parent.items() if p == ni and c in joints]
+
+    def drag_chain(self, name, max_bones=2, locked=()):
+        """Which joints a drag on *name* may rotate, nearest first.
+
+        The chain stops at the limb root (shoulder / hip) and never includes the
+        hips or root, so pulling a hand bends the arm without tipping the whole
+        figure.  Body joints (head, chest, spine) may bend one bone.
+        """
+        if name not in self.node_of or is_root_joint(name):
+            return []
+        if is_limb_root(name):
+            # dragging the start of a limb aims that bone; it must not lean the
+            # torso to follow the cursor
+            return []
+        cap = int(max_bones)
+        if joint_group(name) == "Body":
+            cap = min(cap, 1)
         chain = []
-        for anc in self.joint_ancestors(name, limit=max_bones + 2):
-            if anc in locked:
+        for anc in self.joint_ancestors(name, limit=8):
+            if anc in locked or is_root_joint(anc):
                 break
             chain.append(anc)
-            if len(chain) >= max_bones:
+            if len(chain) >= cap or is_limb_root(anc):
                 break
+        return chain
+
+    def _aim(self, pose, props, bone, tip_name, target):
+        """Rotate *bone* so *tip_name* moves toward *target* (world)."""
+        g = self._globals(pose, props)
+        ni = self.node_of.get(bone)
+        if ni is None or tip_name not in self.node_of:
+            return False
+        p = linalg.translation_of(g[ni])
+        tip = linalg.translation_of(g[self.node_of[tip_name]])
+        v1 = linalg.sub(tip, p)
+        v2 = linalg.sub(target, p)
+        if linalg.length(v1) < 1e-6 or linalg.length(v2) < 1e-6:
+            return False
+        world = linalg.rotation_between(v1, v2)
+        # world rotation -> the joint's own local frame
+        par = self.parent.get(ni)
+        pre = self._adjusted_local(ni, props)
+        if par is not None:
+            pre = linalg.mul4(g.get(par, linalg.IDENTITY4), pre)
+        frame = linalg.mat3_of(pre)
+        inv_frame = linalg.inv3(frame)
+        local_rot = linalg.mul3(linalg.mul3(inv_frame, world), frame)
+        before = pose.get(bone, linalg.IDENTITY3)
+        delta = linalg.mul3(local_rot, before)
+        if _matrix_close(delta, before):
+            return False
+        pose[bone] = delta
+        return True
+
+    def solve_ik(self, pose, props, name, target, max_bones=2, locked=()):
+        """Turn the bones above *name* so the joint chases *target* (world).
+
+        A gizmo-free CCD pass: it only ever rotates joints, never translates, so
+        the figure stays standing.  Locked joints are pivots and are skipped,
+        and the chain stops at them.  Returns the names whose pose changed.
+        """
+        if name not in self.node_of or is_root_joint(name):
+            return []
+        chain = self.drag_chain(name, max_bones, locked)
         if not chain:
+            # Grabbing a limb root aims the bone that starts there.
+            kids = self._children_in_skin(name)
+            if is_limb_root(name) and kids:
+                return [name] if self._aim(pose, props, name, self.names[kids[0]],
+                                           target) else []
             return []
 
         touched = []
         for _ in range(6):
             moved = False
             for bone in chain:
-                g = self._globals(pose, props)
-                ni = self.node_of[bone]
-                p = linalg.translation_of(g[ni])
-                tip = linalg.translation_of(g[self.node_of[name]])
-                v1 = linalg.sub(tip, p)
-                v2 = linalg.sub(target, p)
-                if linalg.length(v1) < 1e-6 or linalg.length(v2) < 1e-6:
-                    continue
-                world = linalg.rotation_between(v1, v2)
-                # world rotation -> the joint's own local frame
-                par = self.parent.get(ni)
-                pre = self._adjusted_local(ni, props)
-                if par is not None:
-                    pre = linalg.mul4(g.get(par, linalg.IDENTITY4), pre)
-                frame = linalg.mat3_of(pre)
-                try:
-                    inv_frame = linalg.inv3(frame)
-                except Exception:
-                    continue
-                local_rot = linalg.mul3(linalg.mul3(inv_frame, world), frame)
-                delta = linalg.mul3(local_rot, pose.get(bone, linalg.IDENTITY3))
-                if _matrix_close(delta, pose.get(bone, linalg.IDENTITY3)):
-                    continue
-                pose[bone] = delta
-                moved = True
-                if bone not in touched:
-                    touched.append(bone)
+                if self._aim(pose, props, bone, name, target):
+                    moved = True
+                    if bone not in touched:
+                        touched.append(bone)
             if not moved:
                 break
         return touched
+
+    # ------------------------------------------------------------------
+    # joint limits
+    # ------------------------------------------------------------------
+    def twist_axis(self, name):
+        """Unit axis along the bone, expressed in the joint's own frame."""
+        got = self._twist_cache.get(name)
+        if got is not None:
+            return got
+        ni = self.node_of.get(name)
+        axis = (0.0, 1.0, 0.0)
+        if ni is not None:
+            kids = [c for c, p in self.parent.items() if p == ni]
+            acc = [0.0, 0.0, 0.0]
+            for c in kids:
+                m = self.bind_local[c]
+                acc[0] += m[3]
+                acc[1] += m[7]
+                acc[2] += m[11]
+            if linalg.length(acc) > 1e-9:
+                axis = linalg.normalize(tuple(acc))
+            else:
+                m = self.bind_local[ni]
+                here = (m[3], m[7], m[11])            # offset from the parent
+                if linalg.length(here) > 1e-9:
+                    axis = linalg.normalize(here)
+        self._twist_cache[name] = axis
+        return axis
+
+    def clamp_rotation(self, name, mat3):
+        """Project a local rotation onto the joint's swing/twist limits."""
+        max_swing, twist_min, twist_max = limits_for(name)
+        axis = self.twist_axis(name)
+        swing, twist = linalg.swing_twist(linalg.mat3_to_quat(mat3), axis)
+        angle, swing_axis = linalg.quat_angle_axis(swing)
+        limit = math.radians(max_swing)
+        if angle > limit:
+            swing = (linalg.quat_axis_angle(swing_axis, limit)
+                     if swing_axis else (0.0, 0.0, 0.0, 1.0))
+        twist_angle = linalg.quat_angle_about(twist, axis)
+        twist_angle = max(math.radians(twist_min),
+                          min(math.radians(twist_max), twist_angle))
+        twist = linalg.quat_axis_angle(axis, twist_angle)
+        return linalg.quat_to_mat3(linalg.quat_mul(swing, twist))
+
+    def clamp_pose(self, pose, names=None):
+        """Clamp every rotated joint to its limits."""
+        targets = list(pose.keys()) if names is None else [n for n in pose if n in names]
+        for name in targets:
+            clamped = self.clamp_rotation(name, pose[name])
+            if not _matrix_close(clamped, pose[name]):
+                pose[name] = clamped
+        return pose
 
     # ------------------------------------------------------------------
     # hands
@@ -493,8 +636,10 @@ def clamp_euler(name, rx, ry, rz):
             max(lim[4], min(lim[5], rz)))
 
 
-def clamp_pose(pose, names=None):
-    """Clamp every joint to its anatomical-ish limits (fingers included)."""
+def clamp_pose(pose, names=None, rig=None):
+    """Clamp every joint to its limits; pass a Rig for swing/twist limits."""
+    if rig is not None:
+        return rig.clamp_pose(pose, names)
     for name in list(pose.keys()):
         if names is not None and name not in names:
             continue

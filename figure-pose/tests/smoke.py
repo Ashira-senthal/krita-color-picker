@@ -34,6 +34,29 @@ assert "shoulder.L" not in locked
 pose.clamp_pose(p)
 assert all(len(v) == 9 for v in p.values())
 
+# a drag must never tip the figure: no body joints in a limb chain, and the
+# root is not draggable at all
+assert rig.drag_chain("wrist.L", 2, ()) == ["elbow.L", "shoulder.L"]
+assert rig.drag_chain("ankle.R", 2, ()) == ["knee.R", "hip.R"]
+assert rig.drag_chain("head", 2, ()) == ["neck"]
+assert rig.drag_chain("spine", 2, ()) == []
+assert rig.drag_chain("hips", 2, ()) == []
+assert rig.solve_ik({}, props, "hips", (0.0, 1.0, 0.0)) == []
+
+torso = {}
+rig.solve_ik(torso, props, "wrist.L", (0.5, 1.5, 0.2), max_bones=2)
+rig.clamp_pose(torso)
+assert not set(torso) & {"chest", "spine", "hips"}, torso
+
+# swing/twist limits: a knee bends 150 deg at most, not 200
+knee = rig.clamp_rotation("knee.L", linalg.euler_xyz_to_mat3(200, 0, 0))
+swing, twist = linalg.swing_twist(linalg.mat3_to_quat(knee), rig.twist_axis("knee.L"))
+import math
+assert math.degrees(linalg.quat_angle_axis(swing)[0]) <= 150.0 + 1e-6
+assert abs(math.degrees(linalg.quat_angle_about(twist, rig.twist_axis("knee.L")))) <= 15.0 + 1e-6
+assert pose.limits_for("knee.L")[0] == 150.0
+assert pose.limits_for("wrist.R")[0] == 70.0
+
 # presets round-trip
 import tempfile
 d = tempfile.mkdtemp()

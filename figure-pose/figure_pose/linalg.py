@@ -192,6 +192,114 @@ def quat_to_mat3(q):
             2.0 * (xz - wy), 2.0 * (yz + wx), 1.0 - 2.0 * (xx + yy))
 
 
+def mat3_to_quat(m):
+    """Row-major 3x3 -> quaternion (x, y, z, w), shortest form."""
+    tr = m[0] + m[4] + m[8]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        w = 0.25 * s
+        x = (m[7] - m[5]) / s
+        y = (m[2] - m[6]) / s
+        z = (m[3] - m[1]) / s
+    elif m[0] > m[4] and m[0] > m[8]:
+        s = math.sqrt(1.0 + m[0] - m[4] - m[8]) * 2.0
+        w = (m[7] - m[5]) / s
+        x = 0.25 * s
+        y = (m[1] + m[3]) / s
+        z = (m[2] + m[6]) / s
+    elif m[4] > m[8]:
+        s = math.sqrt(1.0 + m[4] - m[0] - m[8]) * 2.0
+        w = (m[2] - m[6]) / s
+        x = (m[1] + m[3]) / s
+        y = 0.25 * s
+        z = (m[5] + m[7]) / s
+    else:
+        s = math.sqrt(1.0 + m[8] - m[0] - m[4]) * 2.0
+        w = (m[3] - m[1]) / s
+        x = (m[2] + m[6]) / s
+        y = (m[5] + m[7]) / s
+        z = 0.25 * s
+    if w < 0.0:
+        x, y, z, w = -x, -y, -z, -w
+    return (x, y, z, w)
+
+
+def quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + bw * ax + (ay * bz - az * by),
+            aw * by + bw * ay + (az * bx - ax * bz),
+            aw * bz + bw * az + (ax * by - ay * bx),
+            aw * bw - (ax * bx + ay * by + az * bz))
+
+
+def quat_normalize(q):
+    x, y, z, w = q
+    n = math.sqrt(x * x + y * y + z * z + w * w)
+    if n < 1e-12:
+        return (0.0, 0.0, 0.0, 1.0)
+    return (x / n, y / n, z / n, w / n)
+
+
+def quat_conj(q):
+    return (-q[0], -q[1], -q[2], q[3])
+
+
+def quat_axis_angle(axis, angle):
+    """Quaternion for a rotation of *angle* radians about *axis*."""
+    x, y, z = axis
+    n = math.sqrt(x * x + y * y + z * z)
+    if n < 1e-12:
+        return (0.0, 0.0, 0.0, 1.0)
+    half = angle * 0.5
+    s = math.sin(half) / n
+    return (x * s, y * s, z * s, math.cos(half))
+
+
+def quat_angle_axis(q):
+    """(angle in radians, unit axis) of a quaternion; axis is None at zero."""
+    x, y, z, w = quat_normalize(q)
+    n = math.sqrt(x * x + y * y + z * z)
+    if n < 1e-9:
+        return (0.0, None)
+    angle = 2.0 * math.atan2(n, max(-1.0, min(1.0, w)))
+    return (angle, (x / n, y / n, z / n))
+
+
+def swing_twist(q, axis):
+    """Split q into swing * twist about a local bone axis.
+
+    The twist is the part of the rotation about the bone's own length, the swing
+    is everything that points the bone somewhere else.  Limiting the two
+    separately is what keeps a knee from splaying sideways and a shoulder from
+    corkscrewing (see theorangeduck.com/page/joint-limits).
+    """
+    x, y, z, w = quat_normalize(q)
+    ax, ay, az = linalg_norm(axis)
+    along = x * ax + y * ay + z * az
+    twist = quat_normalize((ax * along, ay * along, az * along, w))
+    if twist[3] < 0.0:
+        twist = (-twist[0], -twist[1], -twist[2], -twist[3])
+    swing = quat_normalize(quat_mul(q, quat_conj(twist)))
+    if swing[3] < 0.0:
+        swing = (-swing[0], -swing[1], -swing[2], -swing[3])
+    return swing, twist
+
+
+def quat_angle_about(q, axis):
+    """Signed twist angle (radians) of q about axis."""
+    ax, ay, az = linalg_norm(axis)
+    x, y, z, w = quat_normalize(q)
+    return 2.0 * math.atan2(x * ax + y * ay + z * az, max(-1.0, min(1.0, w)))
+
+
+def linalg_norm(v):
+    n = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    if n < 1e-12:
+        return (0.0, 0.0, 0.0)
+    return (v[0] / n, v[1] / n, v[2] / n)
+
+
 def axis_angle3(axis, angle):
     x, y, z = axis
     n = math.sqrt(x * x + y * y + z * z)

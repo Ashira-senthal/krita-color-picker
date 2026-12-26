@@ -7,6 +7,78 @@ and reasonably quick without numpy.
 from . import linalg
 
 
+def prune_weights(model, max_hops=2, min_weight=0.02):
+    """Drop skin weights that bind a vertex to a bone far away in the skeleton.
+
+    Auto-rigs leave stray weights on unrelated bones, so raising an arm drags a
+    few hip vertices with it and the surface tears into spikes.  Distance alone
+    cannot tell them apart (a hanging hand sits right next to the thigh), so the
+    test is topological: a vertex keeps only weights on joints within *max_hops*
+    of its heaviest joint.  Real rigs never blend across more than a couple of
+    bones, so this is a no-op on them.  Returns the number of changed vertices.
+    """
+    if not model.get("skins"):
+        return 0
+    parent = model["parent"]
+    changed = 0
+
+    for mn in model["mesh_nodes"]:
+        skin_index = mn["skin"]
+        if skin_index is None or skin_index >= len(model["skins"]):
+            continue
+        skin = model["skins"][skin_index]
+        joint_nodes = list(skin["joints"])
+
+        # tree distance between the joints of this skin, in hops
+        hops = {}
+        for a in joint_nodes:
+            dist = {a: 0}
+            frontier = [a]
+            while frontier and len(dist) < len(joint_nodes):
+                nxt = []
+                for node in frontier:
+                    for nb in (parent.get(node), ):
+                        if nb is None or nb in dist:
+                            continue
+                        dist[nb] = dist[node] + 1
+                        nxt.append(nb)
+                    for child, par in parent.items():
+                        if par == node and child not in dist:
+                            dist[child] = dist[node] + 1
+                            nxt.append(child)
+                frontier = nxt
+            hops[a] = dist
+
+        for prim_i in model["meshes_by_index"][mn["mesh_index"]]:
+            prim = model["meshes"][prim_i]
+            joints = prim.get("joints")
+            weights = prim.get("weights")
+            if not joints or not weights:
+                continue
+            for vi, (jl, wl) in enumerate(zip(joints, weights)):
+                best = max(range(4), key=lambda k: wl[k])
+                if wl[best] <= 0.0 or jl[best] >= len(joint_nodes):
+                    continue
+                root = joint_nodes[jl[best]]
+                reach = hops.get(root, {})
+                keep = []
+                for k in range(4):
+                    j = jl[k]
+                    ok = (wl[k] >= min_weight and j < len(joint_nodes)
+                          and reach.get(joint_nodes[j], 99) <= max_hops)
+                    keep.append(ok)
+                keep[best] = True
+                if all(keep[k] or wl[k] <= 0.0 for k in range(4)):
+                    continue
+                total = sum(wl[k] for k in range(4) if keep[k])
+                if total <= 1e-6:
+                    continue
+                weights[vi] = tuple((wl[k] / total) if keep[k] else 0.0
+                                    for k in range(4))
+                changed += 1
+    return changed
+
+
 def _normal_matrices(affines):
     """Per joint: inverse-transpose of the rotation part (for normals)."""
     out = []

@@ -7,6 +7,8 @@ load it. `female_rigged.glb` is preferred if present, otherwise the first
 ## What ships here
 
 - `female_rigged.glb`: a female base mesh with an auto-generated 17-joint rig
-  (hips, spine, chest, neck, head, arms, legs) and no finger bones. Its skin
-  weights are approximate, so large drags on the torso can look rubbery. It is a
-  placeholder for reference posing, not a production rig.
+  (hips, spine, chest, neck, head, arms, legs) and no finger bones. Its weights
+  are wrong in a way that cannot be repaired from the outside (thigh vertices are
+  bound to the elbow bone), so it tears when an arm is raised. It exists only so
+  the docker has something to show on first run - use your own rigged file for
+  real work.

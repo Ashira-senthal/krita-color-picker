@@ -56,6 +56,13 @@ def sample_model_path():
     return ""
 
 
+def _is_identity(mat3, eps=1e-6):
+    for i in range(9):
+        if abs(mat3[i] - linalg.IDENTITY3[i]) > eps:
+            return False
+    return True
+
+
 def _bgra_to_qimage(buf, size):
     img = QtGui.QImage(buf, size, size, size * 4, Format_ARGB32)
     return img.copy()
@@ -635,6 +642,10 @@ class PoseDocker(DockWidget):
     def begin_drag(self, name):
         if not self.rig:
             return
+        if posemod.is_root_joint(name):
+            self._say("%s is the root of the figure - rotate it with the X/Y/Z "
+                      "sliders, or lock a joint to pivot around." % name)
+            return
         self._push_undo()
         self.current_joint = name
         self._select_in_tree(name)
@@ -663,7 +674,7 @@ class PoseDocker(DockWidget):
                                     target, max_bones=self.ik_bones,
                                     locked=self.locked)
         if touched and self.ik_clamp:
-            posemod.clamp_pose(self.pose, set(touched))
+            self.rig.clamp_pose(self.pose, set(touched))
         self._schedule()
         self._sync_sliders()
 
@@ -759,10 +770,13 @@ class PoseDocker(DockWidget):
             return
         rx, ry, rz = [s.value() for s in self.axis_sliders]
         value = linalg.euler_xyz_to_mat3(rx, ry, rz)
-        if value != linalg.IDENTITY3:
-            self.pose[self.current_joint] = value
-        else:
+        if self.ik_clamp:
+            value = self.rig.clamp_rotation(self.current_joint, value)
+        if _is_identity(value):
             self.pose.pop(self.current_joint, None)
+        else:
+            self.pose[self.current_joint] = value
+        self._sync_sliders()          # show where the limit stopped us
         self._schedule()
         self.viewport.update()
 
