@@ -626,12 +626,16 @@ class PoseDocker(DockWidget):
             return
         size = int(self._drag_size if self._dragging else self._settle_size)
         min_area = DRAG_MIN_AREA if self._dragging else 0.0
+        # a dense rig is previewed through a decimated copy; the export uses the
+        # full mesh.  Building that copy is a one-off, so it stays out of the
+        # frame timing that drives the resolution ladder.
+        preview = self.rig.preview_rig()
         started = time.time()
         try:
             view = self._view(size)
             buf, covered, screens = render.render(
-                self.rig, self.pose, self.props, view, size, mode=self.mode(),
-                min_area=min_area)
+                preview, self.pose, self.props, view, size,
+                mode=self.mode(), min_area=min_area)
         except Exception:
             self._say("Render failed: " + traceback.format_exc(limit=2)
                       .replace("\n", " ")[:300])

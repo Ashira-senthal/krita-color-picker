@@ -315,6 +315,19 @@ class Rig(object):
             m = linalg.mul4(self.bind_global.get(p, linalg.IDENTITY4), m)
         return (m[3] * height, m[7] * height, m[11] * height)
 
+    def preview_rig(self):
+        """A decimated rig for the interactive preview (self if already light)."""
+        got = getattr(self, "_preview_rig", False)
+        if got is not False:
+            return got or self
+        try:
+            from .lod import build_preview
+            preview_model = build_preview(self.model)
+            self._preview_rig = Rig(preview_model) if preview_model else None
+        except Exception:
+            self._preview_rig = None
+        return self._preview_rig or self
+
     def globals(self, pose=None, props=None):
         return self._globals(pose, props)
 

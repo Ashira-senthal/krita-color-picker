@@ -59,16 +59,22 @@ All the vertex maths and the rasteriser use numpy when Krita's Python has it,
 and fall back to plain Python when it does not (no numpy: usable, but a dense
 mesh will crawl). On top of that:
 
+- a dense mesh is decimated for the preview only (vertex clustering down to
+  ~11k triangles); the export always renders the full mesh;
 - the preview resolution adapts: it drops while you drag a joint and climbs back
   when you let go, staying inside a ~30 ms frame budget;
 - sub-pixel triangles are skipped while dragging, which is invisible at preview
   size but saves a lot on dense meshes;
 - an idle frame is rendered at up to 400 px, an export at whatever size you pick.
 
-Measured here (bundled figure, 2.5k verts / 5.2k tris): ~13 ms per drag frame,
-~40 ms for the settled 400 px frame. A 31k-triangle mesh drags at ~60 ms per
-frame; for rigs that dense the next win would be decimating the mesh for the
-preview only, which is not done yet.
+Measured here:
+
+| model | preview | drag frame | settled frame |
+|---|---|---|---|
+| bundled, 5.2k tris | 5.2k | ~13 ms | ~40 ms |
+| 108k-triangle rig | 10.7k | ~21 ms | ~47 ms |
+
+An export at 1024 px from the 108k mesh takes ~0.3 s.
 
 ## Camera and body
 - Camera tab: yaw, pitch, zoom, lens (field of view). Camera is part of saved
