@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=figure_pose
+X-Python-2-Compatible=false
+Name=Figure Pose Reference
+Comment=Load a rigged .glb figure, pose its joints in 3D and export a reference layer
