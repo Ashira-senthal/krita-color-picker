@@ -11,11 +11,13 @@ props       {"height": float, "heads": float}.  These deform the *bind* pose,
 locked      set of joint names that act as a pivot and never rotate by drag.
 """
 import math
+import re
 
 from . import glb, linalg
 
 FINGER_WORDS = ("thumb", "index", "middle", "ring", "pinky", "little")
 SPINE = ("hips", "spine", "chest", "neck", "head")
+_SPLIT = re.compile(r"[._\-:| ]+")
 
 # Grip presets: curl multiplier per digit, 0 = straight, 1 = fully closed.
 # Segment falloff makes the last phalanx curl a little less than the first.
@@ -30,6 +32,64 @@ GRIP_CURL = 78.0          # degrees a fully curled phalanx travels
 SEGMENT_FALLOFF = (1.0, 1.05, 0.75, 0.6, 0.6)
 
 
+def _tokens(name):
+    """Split a bone name into tokens, treating camelCase as word breaks."""
+    out = []
+    for part in _SPLIT.split(name):
+        if not part:
+            continue
+        piece = ""
+        for ch in part:
+            if ch.isupper() and piece:
+                out.append(piece)
+                piece = ch
+            else:
+                piece += ch
+        if piece:
+            out.append(piece)
+    return out
+
+
+def side_of(name):
+    """'L' / 'R' for any common rigger naming (Blender, Mixamo, VRM), else None."""
+    low = name.lower()
+    for word, side in (("left", "L"), ("right", "R")):
+        if word in low:
+            return side
+    for tok in _tokens(name):
+        low_tok = tok.lower()
+        if low_tok in ("l", "left"):
+            return "L"
+        if low_tok in ("r", "right"):
+            return "R"
+    return None
+
+
+def flip_side_name(name):
+    """The mirrored bone name, when the name carries a side marker."""
+    low = name.lower()
+    for word, other in (("left", "right"), ("right", "left")):
+        idx = low.find(word)
+        if idx >= 0:
+            src = name[idx:idx + len(word)]
+            if src.isupper():
+                dst = other.upper()
+            elif src[0].isupper():
+                dst = other.capitalize()
+            else:
+                dst = other
+            return name[:idx] + dst + name[idx + len(word):]
+    m = re.search(r"(^|[._\-:| ])([LlRr])($|[._\-:| ])", name)
+    if m:
+        ch = m.group(2)
+        if ch.lower() == "l":
+            new = "R" if ch.isupper() else "r"
+        else:
+            new = "L" if ch.isupper() else "l"
+        return name[:m.start(2)] + new + name[m.end(2):]
+    return None
+
+
 def finger_of(name):
     """('L', 'index', 1) for 'index.L.01' style names, else None."""
     low = name.lower()
@@ -40,7 +100,7 @@ def finger_of(name):
             break
     if digit is None:
         return None
-    side = "L" if (".l" in low or "_l" in low or low.endswith("l")) else "R"
+    side = side_of(name) or "L"
     seg = 0
     digits = []
     for ch in low:
@@ -56,14 +116,17 @@ def finger_of(name):
 def joint_group(name):
     """Which bucket a joint belongs to in the UI list."""
     low = name.lower()
-    if finger_of(name):
-        return "Hands " + finger_of(name)[0]
-    if any(k in low for k in ("wrist", "hand")):
-        return "Hands " + ("L" if ".l" in low else "R")
-    if any(k in low for k in ("shoulder", "elbow", "clavicle", "arm")):
-        return "Arm " + ("L" if ".l" in low else "R")
-    if any(k in low for k in ("hip.", "knee", "ankle", "foot", "toe", "thigh", "leg")):
-        return "Leg " + ("L" if ".l" in low else "R")
+    info = finger_of(name)
+    if info:
+        return "Hands " + info[0]
+    side = side_of(name) or "L"
+    if any(k in low for k in ("wrist", "hand", "palm")):
+        return "Hands " + side
+    if any(k in low for k in ("shoulder", "elbow", "clavicle", "arm", "forearm")):
+        return "Arm " + side
+    if any(k in low for k in ("hip.", "knee", "ankle", "foot", "toe", "thigh",
+                              "leg", "upleg", "shin")):
+        return "Leg " + side
     if low in SPINE or any(k in low for k in ("pelvis", "torso", "spine", "chest",
                                               "neck", "head", "hips")):
         return "Body"
@@ -84,12 +147,28 @@ class Rig(object):
 
         skin = model["skins"][0] if model["skins"] else None
         self.has_skin = skin is not None
-        self.joint_nodes = list(skin["joints"]) if skin else list(range(self.count))
-        self.joint_names = list(skin["names"]) if skin else list(self.names)
-        self.ibm = list(skin["ibm"]) if skin else [linalg.IDENTITY4] * self.count
+        # A file can carry several skins; every joint gets one slot, while each
+        # skin keeps its own inverse bind matrices in JOINTS_0 order.
+        self.skins = list(model.get("skins") or [])
+        self.joint_nodes = []
+        self.joint_names = []
         self.node_of = {}
-        for node, name in zip(self.joint_nodes, self.joint_names):
-            self.node_of.setdefault(name, node)
+        self._skin_ibm = []
+        seen_nodes = {}
+        for skin in self.skins:
+            ibms = []
+            for node, ibm, name in zip(skin["joints"], skin["ibm"], skin["names"]):
+                if node not in seen_nodes:
+                    seen_nodes[node] = len(self.joint_nodes)
+                    self.joint_nodes.append(node)
+                    self.joint_names.append(name)
+                    self.node_of.setdefault(name, node)
+                ibms.append(ibm)
+            self._skin_ibm.append(ibms)
+        if not self.skins:
+            self.joint_nodes = list(range(self.count))
+            self.joint_names = list(self.names)
+            self.node_of = dict((n, i) for i, n in enumerate(self.names))
 
         self.bind_local = [glb.node_matrix(n) for n in model["nodes"]]
         self.bind_global = self._globals(None, None)
@@ -121,10 +200,8 @@ class Rig(object):
         self.base_heads = max(1e-3, (hi[1] - lo[1]) / head_h)
 
         self.finger_names = [n for n in self.joint_names if finger_of(n)]
-        self.side_names = {"L": [n for n in self.joint_names if isinstance(finger_of(n), tuple)
-                                 and finger_of(n)[0] == "L"],
-                           "R": [n for n in self.joint_names if isinstance(finger_of(n), tuple)
-                                 and finger_of(n)[0] == "R"]}
+        self.side_names = {"L": [n for n in self.joint_names if side_of(n) == "L"],
+                           "R": [n for n in self.joint_names if side_of(n) == "R"]}
 
     # ------------------------------------------------------------------
     # transforms
@@ -191,13 +268,18 @@ class Rig(object):
         return dict((self.names[ni], linalg.translation_of(g[ni]))
                     for ni in self.joint_nodes)
 
-    def skin_affines(self, pose=None, props=None):
-        """Per joint (in skin order) the affine tuple used by linear blend skinning."""
-        g = self._globals(pose, props)
-        out = []
-        for node, ibm in zip(self.joint_nodes, self.ibm):
-            out.append(linalg.affine12(linalg.mul4(g[node], ibm)))
-        return out
+    def skin_affines(self, pose=None, props=None, skin_index=0):
+        """Per joint (in that skin's JOINTS_0 order) the affine for LBS."""
+        return self.affines_from(self._globals(pose, props), skin_index)
+
+    def affines_from(self, globals_, skin_index=0):
+        """Same as skin_affines, reusing an already computed joint table."""
+        if not self.skins:
+            return []
+        skin = self.skins[skin_index]
+        ibms = self._skin_ibm[skin_index]
+        return [linalg.affine12(linalg.mul4(globals_[node], ibm))
+                for node, ibm in zip(skin["joints"], ibms)]
 
     def frame(self, props=None):
         """(center, radius) the camera should frame, honouring body proportions.
@@ -344,21 +426,17 @@ class Rig(object):
     # helpers for the UI
     # ------------------------------------------------------------------
     def mirror_pose(self, pose, names=None):
-        """Copy L<->R rotations.  Bone axes differ per side, so this is the
-        conventional shortcut (flip Y and Z) rather than an exact mirror."""
+        """Copy one side's rotations onto the other.  Bone axes differ per
+        side, so this is the conventional shortcut (flip Y and Z) rather than
+        an exact mirror.  Works with any naming that says Left/Right or L/R."""
         out = dict(pose)
-        pairs = {}
+        known = set(names or self.joint_names)
         for name in (names or self.joint_names):
-            if name.endswith(".L"):
-                pairs[name] = name[:-2] + ".R"
-            elif name.endswith(".R"):
-                pairs[name] = name[:-2] + ".L"
-        for src, dst in pairs.items():
-            if src in pose:
-                rx, ry, rz = linalg.mat3_to_euler_xyz(pose[src])
-                out[dst] = linalg.euler_xyz_to_mat3(rx, -ry, -rz)
-            else:
-                out.pop(dst, None)
+            other = flip_side_name(name)
+            if not other or other not in known or name not in pose:
+                continue
+            rx, ry, rz = linalg.mat3_to_euler_xyz(pose[name])
+            out[other] = linalg.euler_xyz_to_mat3(rx, -ry, -rz)
         return out
 
 

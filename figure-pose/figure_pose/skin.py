@@ -16,20 +16,19 @@ def _normal_matrices(affines):
     return out
 
 
-def pose_geometry(rig):
-    """(positions, normals, triangles) in world space for the current pose.
-
-    Call as pose_geometry(rig) after setting rig current pose via
-    rig.pose / rig.props, kept in a small holder to avoid recomputing twice.
-    """
-    raise NotImplementedError("use build_geometry(rig, pose, props)")
-
-
 def build_geometry(rig, pose=None, props=None):
     model = rig.model
-    globals_ = rig._globals(pose, props)
-    affines = rig.skin_affines(pose, props) if rig.has_skin else []
-    nmats = _normal_matrices(affines) if affines else []
+    globals_ = rig.globals(pose, props)
+    skinned_cache = {}
+
+    def per_skin(index):
+        """(affines, normal matrices) for one skin, computed once per frame."""
+        got = skinned_cache.get(index)
+        if got is None:
+            affines = rig.affines_from(globals_, index)
+            got = (affines, _normal_matrices(affines) if affines else [])
+            skinned_cache[index] = got
+        return got
 
     positions = []
     normals = []
@@ -49,7 +48,11 @@ def build_geometry(rig, pose=None, props=None):
             nrm = prim["normal"]
             joints = prim["joints"]
             weights = prim["weights"]
-            skinned = bool(skin_index is not None and joints and weights and affines)
+            skinned = bool(skin_index is not None and joints and weights
+                           and rig.has_skin
+                           and 0 <= skin_index < len(rig.skins))
+            if skinned:
+                affines, nmats = per_skin(skin_index)
 
             if skinned:
                 for vi in range(len(pos)):

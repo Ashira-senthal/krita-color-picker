@@ -32,7 +32,7 @@ from .qtcompat import (
 
 PREVIEW = 400          # render size of a settled frame
 DRAG_PREVIEW = 240     # render size while a handle is dragged
-HANDLE_RADIUS = 10.0   # grab radius in widget pixels
+HANDLE_RADIUS = 12.0   # grab radius in widget pixels
 
 GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 
@@ -42,12 +42,17 @@ def package_dir():
 
 
 def sample_model_path():
-    """The bundled rigged figure, if this copy ships one."""
-    for rel in (("assets", "female_rigged.glb"),
-                ("..", "assets", "female_rigged.glb")):
-        p = os.path.normpath(os.path.join(package_dir(), *rel))
-        if os.path.exists(p):
-            return p
+    """The bundled rigged figure; any .glb/.gltf dropped in assets/ also works."""
+    for folder in (os.path.join(package_dir(), "assets"),
+                   os.path.normpath(os.path.join(package_dir(), "..", "assets"))):
+        preferred = os.path.join(folder, "female_rigged.glb")
+        if os.path.exists(preferred):
+            return preferred
+        if os.path.isdir(folder):
+            found = sorted(f for f in os.listdir(folder)
+                           if f.lower().endswith((".glb", ".gltf")))
+            if found:
+                return os.path.join(folder, found[0])
     return ""
 
 
@@ -107,13 +112,18 @@ class Viewport(QtWidgets.QWidget):
     def _handle_at(self, pos):
         scale, off, side = self._layout()
         best = None
-        best_d = HANDLE_RADIUS
-        for name, (sx, sy, _depth) in self._screens.items():
+        best_key = None
+        for name, (sx, sy, depth) in self._screens.items():
             wx = off[0] + sx * scale
             wy = off[1] + sy * scale
             d = ((wx - pos.x()) ** 2 + (wy - pos.y()) ** 2) ** 0.5
-            if d <= best_d:
-                best, best_d = name, d
+            if d > HANDLE_RADIUS:
+                continue
+            # nearest dot wins; on near-ties the joint facing the camera wins,
+            # so an overlapped hand does not steal the elbow's dot
+            key = (round(d / 3.0), d + depth * 2.0)
+            if best_key is None or key < best_key:
+                best, best_key = name, key
         return best
 
     # ------------------------------------------------------------------
@@ -176,10 +186,13 @@ class Viewport(QtWidgets.QWidget):
 
     def mouseMoveEvent(self, event):
         if self._mode is None:
-            if self._pixmap is not None and self._handle_at(event.pos()):
+            name = self._handle_at(event.pos()) if self._pixmap is not None else None
+            if name:
                 self.setCursor(OpenHandCursor)
+                self.setToolTip(name)
             else:
                 self.setCursor(ArrowCursor)
+                self.setToolTip("")
             return
         if self._mode == "pose":
             self.owner.drag_to(*self._to_image(event.pos()))
@@ -508,14 +521,19 @@ class PoseDocker(DockWidget):
         self.load_model(path)
 
     def load_file(self):
+        start = ""
+        last = self.store.last_model()
+        if last and os.path.dirname(last):
+            start = os.path.dirname(last)
         path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            None, "Open rigged figure", "", "glTF binary (*.glb)")
+            None, "Open rigged figure", start,
+            "glTF model (*.glb *.gltf);;All files (*)")
         if path:
             self.load_model(path)
 
     def load_model(self, path, quiet=False):
         try:
-            model = glb.load_glb(path)
+            model = glb.load(path)
             rig = posemod.Rig(model)
         except Exception as exc:
             if not quiet:

@@ -12,8 +12,11 @@ Data shapes, deliberately simple (lists of tuples, no numpy):
                           "weights": [(w, x, y, z), ...] or None,
                           "idx": [(i0, i1, i2), ...]}
 """
+import base64
 import json
+import os
 import struct
+from urllib.parse import unquote
 
 from . import linalg
 
@@ -82,10 +85,60 @@ def node_matrix(node):
                       r3, node.get("scale", (1.0, 1.0, 1.0)))
 
 
+def read_gltf(path):
+    """Read a JSON .gltf, folding its buffers into one binary blob.
+
+    Buffers may be embedded (data: URIs) or side-car files next to the .gltf.
+    Their bufferViews are re-based onto the combined blob so the accessor code
+    can stay identical to the .glb path.
+    """
+    with open(path, "r", encoding="utf-8") as f:
+        gltf = json.load(f)
+    base = os.path.dirname(os.path.abspath(path))
+    blob = bytearray()
+    offsets = []
+    for buf in gltf.get("buffers", []):
+        uri = buf.get("uri", "") or ""
+        if uri.startswith("data:"):
+            payload = base64.b64decode(uri.split(",", 1)[1])
+        elif uri:
+            with open(os.path.join(base, unquote(uri)), "rb") as f:
+                payload = f.read()
+        else:
+            payload = b""
+        offsets.append(len(blob))
+        blob.extend(payload)
+        blob.extend(b"\0" * ((-len(blob)) % 4))
+    views = []
+    for view in gltf.get("bufferViews", []):
+        v = dict(view)
+        v["byteOffset"] = view.get("byteOffset", 0) + offsets[view.get("buffer", 0)]
+        views.append(v)
+    gltf["bufferViews"] = views
+    return gltf, bytes(blob)
+
+
+def load(path):
+    """Load either a .glb or a JSON .gltf; everything else is rejected."""
+    low = path.lower()
+    if low.endswith((".gltf", ".json")):
+        gltf, binary = read_gltf(path)
+        return build_rig(gltf, binary)
+    if low.endswith(".glb"):
+        return load_glb(path)
+    raise ValueError("Unsupported model format: %s (need .glb or .gltf)"
+                     % os.path.basename(path))
+
+
 def load_glb(path):
     with open(path, "rb") as f:
         data = f.read()
     gltf, binary = read_chunks(data)
+    return build_rig(gltf, binary)
+
+
+def build_rig(gltf, binary):
+    """glTF JSON + binary blob -> the dict shape the rest of the plugin uses."""
     nodes = gltf.get("nodes", [])
 
     # unique, human-readable names: the whole UI keys off them

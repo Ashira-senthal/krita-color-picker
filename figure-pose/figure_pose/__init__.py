@@ -1,4 +1,5 @@
 """Krita plugin: 3D figure pose reference docker."""
+import os
 import traceback
 
 try:  # registration only works inside Krita; the core modules stay importable for tests
@@ -11,9 +12,17 @@ try:  # registration only works inside Krita; the core modules stay importable f
     )
 except ImportError:
     pass
-except Exception as _e:  # pragma: no cover - only happens inside Krita
+except Exception:
+    # A failed registration otherwise leaves the docker silently missing, which
+    # is indistinguishable from "the plugin is not enabled".
     try:
-        with open("/tmp/figure_pose_init.log", "w") as _f:
-            _f.write("FAILED: %r\n%s\n" % (_e, traceback.format_exc()))
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(
+            os.path.expanduser("~"), ".local", "share")
+        folder = os.path.join(base, "krita", "figure_pose")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "plugin_error.log")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(traceback.format_exc())
+        print("figure_pose: registration failed, see %s" % path)
     except Exception:
-        pass
+        print(traceback.format_exc())

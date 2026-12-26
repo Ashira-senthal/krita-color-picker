@@ -15,8 +15,27 @@ No external dependencies: pure Python, runs on Krita 5 (PyQt5) and Krita 6
 2. Restart Krita, then enable **3D Figure Pose** under Settings > Dockers.
 3. Click **Sample** to load the bundled figure, or **Load .glb**.
 
+## Loading a rig
+Any rigged `.glb` or `.gltf` works (embedded or side-car buffers, one or more
+skins). Two ways in:
+
+- **Load .glb** and pick the file. The dialog remembers the last folder, and
+the last opened model is reloaded automatically next time.
+- Drop it into `assets/` and press **Sample**. `female_rigged.glb` is preferred;
+otherwise the first `.glb` / `.gltf` in that folder is used.
+
+Joint names do not need a particular convention: `hand.L`, `Hand_L`,
+`mixamorig:LeftHand` and `J_Bip_L_Hand` are all understood, and are grouped,
+mirrored and (for fingers) curled accordingly.
+
+Deformation quality comes from the rig's own skin weights. The bundled figure
+was auto-rigged from a base mesh, so heavy drags on the torso and shoulders can
+look rubbery; a rig that deforms cleanly in Blender or CSP will deform cleanly
+here too.
+
 ## Posing
 - Drag a white dot on the figure to pose the limb (CCD inverse kinematics).
+  Hover a dot to see which joint it is.
 - Drag empty space to orbit, right/middle drag to pan, wheel to zoom,
   double-click to reset the view.
 - **Lock** a joint to make it the pivot for dragging other parts.
