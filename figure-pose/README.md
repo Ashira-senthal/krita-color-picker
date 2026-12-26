@@ -83,9 +83,20 @@ An export at 1024 px from the 108k mesh takes ~0.3 s, and the preview copies
 cost about 0.6 s once per load.
 
 ## Camera and body
-- Camera tab: yaw, pitch, zoom, lens (field of view). Camera is part of saved
-  poses.
-- Body tab: height and head-to-body ratio, reset to default.
+The camera is a real lens, the way a 3D drawing figure's camera is:
+
+    FOV = 2 * arctan(d / 2f)      d = 36 mm sensor, f = focal length
+
+- Camera tab: yaw, pitch, zoom and **Lens** in millimetres (12-200 mm, default
+  50 mm, the reference lens). The angle is computed from the formula above, and
+  the `Lens ... field of view` line under the slider shows the result.
+- The orbit distance is solved so the figure fills the frame at any focal
+  length, so a long lens flattens perspective and a wide lens exaggerates it
+  instead of just cropping.
+- Zoom moves the camera closer (a dolly). Wheel zooms, drag orbits, right drag
+  pans. Camera settings are part of saved poses.
+- Body tab: height and head-to-body ratio, reset to default. Framing follows
+the body proportions.
 
 ## Canvas export
 - Choose size and style (Shaded / Silhouette), layer name.

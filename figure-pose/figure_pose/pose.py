@@ -357,8 +357,8 @@ class Rig(object):
         return [linalg.affine12(linalg.mul4(globals_[node], ibm))
                 for node, ibm in zip(skin["joints"], ibms)]
 
-    def frame(self, props=None):
-        """(center, radius) the camera should frame, honouring body proportions.
+    def _frame_data(self, props=None):
+        """(center, radius, lo, hi) of the rest-pose figure; cached per props.
 
         Measured from the actual rest-pose geometry, so a taller or
         longer-legged figure stays inside the preview instead of walking out
@@ -380,15 +380,25 @@ class Rig(object):
         if len(pts):
             lo = [min(p[i] for p in pts) for i in range(3)]
             hi = [max(p[i] for p in pts) for i in range(3)]
-            center = tuple((lo[i] + hi[i]) * 0.5 for i in range(3))
-            radius = max(1e-3, linalg.length(linalg.sub(hi, lo)) * 0.5)
         else:
             h = float(props.get("height", 1.0))
-            center = tuple(v * h for v in self.mesh_center)
-            radius = self.mesh_radius * h
-        out = (center, radius)
+            lo = [v * h for v in self.mesh_lo]
+            hi = [v * h for v in self.mesh_hi]
+        center = tuple((lo[i] + hi[i]) * 0.5 for i in range(3))
+        radius = max(1e-3, linalg.length(linalg.sub(hi, lo)) * 0.5)
+        out = (center, radius, lo, hi)
         self._frame_cache[key] = out
         return out
+
+    def frame(self, props=None):
+        """(center, radius) the camera orbits around."""
+        center, radius, _lo, _hi = self._frame_data(props)
+        return center, radius
+
+    def frame_bounds(self, props=None):
+        """(lo, hi) box the camera has to fit on screen."""
+        _center, _radius, lo, hi = self._frame_data(props)
+        return lo, hi
 
     # ------------------------------------------------------------------
     # posing

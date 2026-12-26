@@ -14,6 +14,7 @@ All 3D work happens on the GUI thread in pure Python; a full preview frame is
 a few tens of milliseconds on a normal desktop, and a coarse frame is used
 while dragging so the handle stays under the cursor.
 """
+import math
 import os
 import time
 import traceback
@@ -255,7 +256,8 @@ class PoseDocker(DockWidget):
         self.locked = set()
         self.current_joint = None
 
-        self.yaw, self.pitch, self.zoom, self.fov = 30.0, 6.0, 1.0, 35.0
+        self.yaw, self.pitch = 30.0, 6.0
+        self.zoom, self.lens = 1.0, render.DEFAULT_LENS_MM
         self.pan_world = (0.0, 0.0, 0.0)
         self.ik_bones = 2
         self.ik_clamp = True
@@ -450,14 +452,21 @@ class PoseDocker(DockWidget):
                                              int(self.pitch), self._on_camera, u"\u00b0")
         self.zoom_slider = self._slider_row(grid, 2, "Zoom", 25, 400, 100,
                                             self._on_camera, "%")
-        self.fov_slider = self._slider_row(grid, 3, "Lens", 15, 90, int(self.fov),
+        self.fov_slider = self._slider_row(grid, 3, "Lens", 12, 200,
+                                           int(round(self.lens)),
                                            self._on_camera, "mm")
-        self.fov_slider.setToolTip("Field of view; the bundled camera default "
-                                   "matches a ~50 mm lens feel")
+        self.fov_slider.setToolTip(
+            "Focal length. FOV = 2 x arctan(d / 2f) with d = 36 mm (full frame):\n"
+            "12 mm is a wide angle, 50 mm the reference lens, 200 mm a long "
+            "lens that flattens perspective.")
+        self.fov_label = QtWidgets.QLabel("")
+        self.fov_label.setWordWrap(True)
+        grid.addWidget(self.fov_label, 4, 0, 1, 3)
         btn = QtWidgets.QPushButton("Reset view")
         btn.clicked.connect(self.reset_view)
-        grid.addWidget(btn, 4, 0, 1, 3)
-        grid.setRowStretch(5, 1)
+        grid.addWidget(btn, 5, 0, 1, 3)
+        grid.setRowStretch(6, 1)
+        self._update_fov_label()
         return page
 
     def _build_body_tab(self):
@@ -623,7 +632,12 @@ class PoseDocker(DockWidget):
             return None
         center, radius = self.rig.frame(self.props)
         center = linalg.add(center, self.pan_world)
-        return render.View(center, radius, self.yaw, self.pitch, self.zoom, self.fov)
+        lo, hi = self.rig.frame_bounds(self.props)
+        pan = self.pan_world
+        box = ((lo[0] + pan[0], lo[1] + pan[1], lo[2] + pan[2]),
+               (hi[0] + pan[0], hi[1] + pan[1], hi[2] + pan[2]))
+        return render.View(center, radius, self.yaw, self.pitch, self.zoom,
+                           self.lens, box=box)
 
     def mode(self):
         return "silhouette" if self.mode_combo.currentIndex() == 1 else "shaded"
@@ -755,8 +769,7 @@ class PoseDocker(DockWidget):
         forward = linalg.normalize(linalg.sub(view.center, view.eye))
         right = linalg.normalize(linalg.cross(forward, (0.0, 1.0, 0.0)))
         up = linalg.cross(right, forward)
-        per_px = (2.0 * view.dist * 0.5) / max(size, 1)
-        per_px = view.radius * 2.4 / max(size, 1)
+        per_px = view.world_per_pixel(size)
         shift = linalg.add(linalg.scale(right, -dx * per_px),
                            linalg.scale(up, dy * per_px))
         self.pan_world = linalg.add(self.pan_world, shift)
@@ -770,14 +783,17 @@ class PoseDocker(DockWidget):
         self._schedule()
 
     def reset_view(self):
-        self.yaw, self.pitch, self.zoom, self.fov = 30.0, 6.0, 1.0, 35.0
+        self.yaw, self.pitch = 30.0, 6.0
+        self.zoom = 1.0
+        self.lens = render.DEFAULT_LENS_MM
         self.pan_world = (0.0, 0.0, 0.0)
         self._loading_ui = True
         self.yaw_slider.setValue(30)
         self.pitch_slider.setValue(6)
         self.zoom_slider.setValue(100)
-        self.fov_slider.setValue(35)
+        self.fov_slider.setValue(int(round(self.lens)))
         self._loading_ui = False
+        self._update_fov_label()
         self._schedule()
 
     # ------------------------------------------------------------------
@@ -921,8 +937,17 @@ class PoseDocker(DockWidget):
         self.yaw = float(self.yaw_slider.value())
         self.pitch = float(self.pitch_slider.value())
         self.zoom = max(0.25, self.zoom_slider.value() / 100.0)
-        self.fov = float(self.fov_slider.value())
+        self.lens = float(self.fov_slider.value())
+        self._update_fov_label()
         self._schedule()
+
+    def _update_fov_label(self):
+        if getattr(self, "fov_label", None) is None:
+            return
+        fov = math.degrees(render.lens_fov(self.lens, render.SENSOR_MM))
+        self.fov_label.setText(
+            "%d mm lens on a 36 mm sensor: %.1f\u00b0 across the frame"
+            % (int(round(self.lens)), fov))
 
     def _on_body(self, _value):
         self.props = {"height": self.height_slider.value() / 100.0,
@@ -944,7 +969,9 @@ class PoseDocker(DockWidget):
     # ------------------------------------------------------------------
     def _camera_dict(self):
         return {"yaw": self.yaw, "pitch": self.pitch, "zoom": self.zoom,
-                "fov": self.fov, "pan": list(self.pan_world)}
+                "lens": self.lens,
+                "fov": math.degrees(render.lens_fov(self.lens, render.SENSOR_MM)),
+                "pan": list(self.pan_world)}
 
     def save_pose(self):
         if not self.rig:
@@ -987,19 +1014,25 @@ class PoseDocker(DockWidget):
         cam = payload.get("camera") or {}
         self.yaw = float(cam.get("yaw", self.yaw))
         self.pitch = float(cam.get("pitch", self.pitch))
-        self.zoom = float(cam.get("zoom", self.zoom))
-        self.fov = float(cam.get("fov", self.fov))
+        self.zoom = max(0.25, min(4.0, float(cam.get("zoom", self.zoom))))
+        if "lens" in cam:
+            self.lens = max(1.0, float(cam["lens"]))
+        elif "fov" in cam:            # older presets stored the field of view
+            self.lens = render.SENSOR_MM / (2.0 * math.tan(
+                math.radians(float(cam["fov"])) * 0.5))
         pan = cam.get("pan") or [0.0, 0.0, 0.0]
         self.pan_world = tuple(float(v) for v in pan)
         self._loading_ui = True
         self.yaw_slider.setValue(int(round(self.yaw)))
         self.pitch_slider.setValue(int(round(self.pitch)))
         self.zoom_slider.setValue(int(round(self.zoom * 100)))
-        self.fov_slider.setValue(int(round(self.fov)))
+        self.fov_slider.setValue(int(round(min(200.0, max(12.0, self.lens)))))
+        self.lens = float(self.fov_slider.value())
         self.height_slider.setValue(int(round(self.props["height"] * 100)))
         if self.props["heads"] > 0:
             self.heads_slider.setValue(int(round(self.props["heads"] * 10)))
         self._loading_ui = False
+        self._update_fov_label()
         self._sync_sliders()
         self._schedule()
         self._say('Loaded pose "%s"' % name)

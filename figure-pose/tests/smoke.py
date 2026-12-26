@@ -1,4 +1,5 @@
 """Run with:  python3 tests/smoke.py   (no Krita, no numpy needed)."""
+import math
 import os
 import sys
 import types
@@ -17,10 +18,40 @@ assert rig.has_fingers() is False
 props = {"height": 1.1, "heads": 6.5}
 center, radius = rig.frame(props)
 assert radius > 0
-view = render.View(center, radius, 30, 6, 1, 35)
+lo, hi = rig.frame_bounds(props)
+view = render.View(center, radius, 30, 6, 1.0, box=(lo, hi))
 buf, covered, screens = render.render(rig, {}, props, view, 64, mode="shaded")
 assert covered > 0 and len(buf) == 64 * 64 * 4
 assert len(screens) == len(rig.joint_names)
+assert abs(view.lens - render.DEFAULT_LENS_MM) < 1e-9
+
+# camera: FOV = 2*arctan(d/2f), and the framing solves the distance from it
+assert abs(math.degrees(render.lens_fov(50, 36)) - 39.5978) < 1e-3
+assert abs(math.degrees(render.lens_fov(100, 36)) - 20.4079) < 1e-3
+
+
+def silhouette_rows(view, size=128):
+    buf, covered, _ = render.render(rig, {}, props, view, size, mode="silhouette")
+    assert covered > 0, "nothing drawn"
+    rows = [y for y in range(size)
+            if any(buf[y * size * 4 + x * 4 + 3] for x in range(size))]
+    return rows[0], rows[-1], size
+
+
+# every lens frames the same figure: closer for wide angles, farther for long
+prev_dist = 0.0
+for lens in (12, 24, 50, 85, 200):
+    v = render.View(center, radius, 30, 6, 1.0, lens, box=(lo, hi))
+    assert abs(math.degrees(render.lens_fov(lens)) - v.fov_y) < 0.5
+    assert v.dist > prev_dist, "a longer lens must stand farther back"
+    prev_dist = v.dist
+    top, bottom, size = silhouette_rows(v)
+    assert top >= 1 and bottom <= size - 2, "figure left the frame at %d mm" % lens
+    assert (bottom - top) >= 0.60 * size, "figure too small at %d mm" % lens
+
+# zoom is a dolly: same lens, camera closer
+z = render.View(center, radius, 30, 6, 2.0, box=(lo, hi))
+assert z.dist < view.dist
 
 # IK + lock + clamp
 p = {}
@@ -51,7 +82,6 @@ assert not set(torso) & {"chest", "spine", "hips"}, torso
 # swing/twist limits: a knee bends 150 deg at most, not 200
 knee = rig.clamp_rotation("knee.L", linalg.euler_xyz_to_mat3(200, 0, 0))
 swing, twist = linalg.swing_twist(linalg.mat3_to_quat(knee), rig.twist_axis("knee.L"))
-import math
 assert math.degrees(linalg.quat_angle_axis(swing)[0]) <= 150.0 + 1e-6
 assert abs(math.degrees(linalg.quat_angle_about(twist, rig.twist_axis("knee.L")))) <= 15.0 + 1e-6
 assert pose.limits_for("knee.L")[0] == 150.0

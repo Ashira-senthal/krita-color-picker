@@ -16,6 +16,27 @@ def look_at(eye, target, up=(0.0, 1.0, 0.0)):
             0.0, 0.0, 0.0, 1.0)
 
 
+# Full-frame 35 mm film: the sensor the lens is measured against.  A frame is
+# fitted to its long side, and the other side follows from the aspect ratio.
+SENSOR_MM = 36.0
+DEFAULT_LENS_MM = 50.0
+FRAME_MARGIN = 1.04       # a little air around the figure, like a photo crop
+
+
+def lens_fov(lens_mm, sensor_mm=SENSOR_MM):
+    """Angle a lens of *lens_mm* covers across a sensor of *sensor_mm*.
+
+        FOV = 2 * arctan(d / 2f)
+
+    which is the picture: the sensor half-width over the focal length is the
+    tangent of the half-angle, so doubling the lens halves the tangent, and a
+    very long lens tends to a flat, orthographic view.
+    """
+    lens = max(1.0, float(lens_mm))
+    sensor = max(1e-6, float(sensor_mm))
+    return 2.0 * math.atan(sensor / (2.0 * lens))
+
+
 def perspective(fovy_deg, aspect, near, far):
     f = 1.0 / math.tan(math.radians(fovy_deg) * 0.5)
     return (f / aspect, 0.0, 0.0, 0.0,
@@ -25,25 +46,109 @@ def perspective(fovy_deg, aspect, near, far):
 
 
 class View(object):
-    """Orbit camera state; also projects world points to the preview widget."""
+    """Orbit camera state; also projects world points to the preview widget.
 
-    def __init__(self, center, radius, yaw=30.0, pitch=10.0, zoom=1.0, fov=35.0):
+    The camera is a real lens, not a bare field-of-view number: *lens* is its
+    focal length in millimetres, and the angle comes from ``lens_fov``.  The
+    orbit distance is then solved so the framed box fills the picture, which
+    means changing the lens changes perspective (50 mm looks like a portrait
+    lens, 18 mm like a wide angle) instead of just cropping.
+    """
+
+    def __init__(self, center, radius, yaw=30.0, pitch=10.0, zoom=1.0,
+                 lens=DEFAULT_LENS_MM, aspect=1.0, box=None):
         self.center = tuple(center)
         self.radius = max(1e-3, radius)
         self.yaw = yaw
         self.pitch = max(-89.0, min(89.0, pitch))
         self.zoom = max(0.15, zoom)
-        self.fov = fov
-        self.dist = self.radius * 3.0 / max(self.zoom, 0.05)
+        self.aspect = max(1e-3, float(aspect))
+        self.lens = max(1.0, float(lens))
+
+        # sensor fit: the long side of the frame is the 36 mm dimension
+        long_fov = lens_fov(self.lens, SENSOR_MM)
+        half_angle = math.tan(long_fov * 0.5)
+        if self.aspect >= 1.0:
+            self.fov_x = math.degrees(long_fov)
+            self.fov_y = math.degrees(2.0 * math.atan(half_angle / self.aspect))
+        else:
+            self.fov_y = math.degrees(long_fov)
+            self.fov_x = math.degrees(2.0 * math.atan(half_angle * self.aspect))
+        self.fov = self.fov_y          # kept for callers that only want an angle
+
         yr = math.radians(self.yaw)
         pr = math.radians(self.pitch)
-        self.eye = (self.center[0] + self.dist * math.cos(pr) * math.sin(yr),
-                    self.center[1] + self.dist * math.sin(pr),
-                    self.center[2] + self.dist * math.cos(pr) * math.cos(yr))
+        self._dir = (math.cos(pr) * math.sin(yr), math.sin(pr),
+                     math.cos(pr) * math.cos(yr))
+
+        # stand far enough back that the figure fits, whatever the lens: a
+        # sphere fit would be exact for a sphere, but the figure is a tall box,
+        # so solve on its corners and the framing stays put from 12 to 200 mm
+        dist = (FRAME_MARGIN * self.radius /
+                max(1e-6, math.sin(math.radians(self.fov_y) * 0.5)))
+        if box is not None:
+            dist = self._fit_box(box, dist, 0.94)
+        # zoom dollies the camera in, but never inside the figure's own box
+        self.dist = max(dist / max(self.zoom, 0.05), self.radius * 0.25)
+
+        self.eye = (self.center[0] + self.dist * self._dir[0],
+                    self.center[1] + self.dist * self._dir[1],
+                    self.center[2] + self.dist * self._dir[2])
         self.view = look_at(self.eye, self.center)
-        self.proj = perspective(self.fov, 1.0, max(self.dist * 0.02, 1e-4),
-                                self.dist * 12.0)
+        near = max(1e-4, min(self.dist, self.radius) * 0.02)
+        far = self.dist + self.radius * 4.0 + near
+        self.proj = perspective(self.fov_y, self.aspect, near, far)
         self.clip = linalg.mul4(self.proj, self.view)
+
+    def _fit_box(self, box, start, target):
+        """Closest orbit distance at which the whole box fits the frame.
+
+        *target* is how much of a half-frame the widest corner may reach.  Each
+        corner's projected offset only shrinks as the camera backs away, so
+        "does it fit" is monotone in distance and a bisection finds the exact
+        answer without the oscillation a step-by-step solve has on a near, tall
+        subject at a wide angle.
+        """
+        lo, hi = box
+        corners = [(x, y, z) for x in (lo[0], hi[0])
+                   for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]
+        half_y = math.tan(math.radians(self.fov_y) * 0.5)
+        half_x = half_y * self.aspect
+
+        def worst_at(dist):
+            eye = (self.center[0] + dist * self._dir[0],
+                   self.center[1] + dist * self._dir[1],
+                   self.center[2] + dist * self._dir[2])
+            view = look_at(eye, self.center)
+            worst = 0.0
+            for (x, y, z) in corners:
+                vx = view[0] * x + view[1] * y + view[2] * z + view[3]
+                vy = view[4] * x + view[5] * y + view[6] * z + view[7]
+                depth = -(view[8] * x + view[9] * y + view[10] * z + view[11])
+                if depth <= 1e-6:
+                    return float("inf")      # corner behind the camera
+                worst = max(worst, abs(vx) / (depth * half_x),
+                            abs(vy) / (depth * half_y))
+            return worst
+
+        near = max(self.radius * 0.05, 1e-6)
+        far = max(start * 4.0, near * 1.01)
+        best = far
+        for _ in range(30):
+            mid = (near + far) * 0.5
+            if worst_at(mid) <= target:
+                best = mid
+                far = mid
+            else:
+                near = mid
+            if far - near <= best * 1e-3:
+                break
+        return best
+
+    def world_per_pixel(self, size):
+        """How much world space one preview pixel spans at the orbit centre."""
+        return (2.0 * self.dist * math.tan(math.radians(self.fov_y) * 0.5)
+                / max(size, 1))
 
     # ------------------------------------------------------------------
     def project(self, p, size):
