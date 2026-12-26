@@ -27,7 +27,7 @@ from .qtcompat import (
     LeftButton, MiddleButton, RightButton, KeepAspectRatio, SmoothPixmap,
     SmoothTransformation, UserRole, Antialiasing, Format_ARGB32,
     SizeExpanding, SizeFixed, SizePreferred, ClosedHandCursor,
-    OpenHandCursor, ArrowCursor,
+    OpenHandCursor, ArrowCursor, QPixmap,
 )
 
 PREVIEW = 400          # render size of a settled frame
@@ -602,7 +602,7 @@ class PoseDocker(DockWidget):
             return
         self._frame_size = size
         self._screens = screens
-        pixmap = QtWidgets.QPixmap.fromImage(_bgra_to_qimage(buf, size))
+        pixmap = QPixmap.fromImage(_bgra_to_qimage(buf, size))
         self.viewport.set_frame(pixmap, screens, size)
         self.status.setText("%d joints - %d px covered - drag a dot to pose, "
                             "drag empty space to orbit"
