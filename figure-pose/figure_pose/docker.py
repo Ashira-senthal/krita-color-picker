@@ -1,205 +1,1082 @@
-import numpy as np
-from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QImage, QPixmap
-from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QSlider,
-    QListWidget, QFileDialog, QMessageBox, QGroupBox,
-)
+"""The Krita docker: a poseable 3D mannequin you draw from.
+
+Layout
+------
+    [Load .glb] [Sample] [Save pose] [Load pose] [Undo]
+    +------------------------------------------------+
+    |  viewport: drag a joint dot to pose, drag empty |
+    |  space to orbit, wheel to zoom, right drag pans |
+    +------------------------------------------------+
+    Pose | Hands | Camera | Body | Canvas      (tabs)
+    status line
+
+All 3D work happens on the GUI thread in pure Python; a full preview frame is
+a few tens of milliseconds on a normal desktop, and a coarse frame is used
+while dragging so the handle stays under the cursor.
+"""
+import os
+import traceback
+
 from krita import DockWidget, Krita
 
-from .glb import load_glb
-from .render import render_pose, to_premultiplied_bgra8, model_bounds
+from . import glb, linalg, presets, render
+from . import pose as posemod
+from .qtcompat import (
+    PyQt6, QtCore, QtGui, QtWidgets, Qt,
+    AlignCenter, AlignLeft, AlignRight, AlignTop, Horizontal, Vertical,
+    LeftButton, MiddleButton, RightButton, KeepAspectRatio, SmoothPixmap,
+    SmoothTransformation, UserRole, Antialiasing, Format_ARGB32,
+    SizeExpanding, SizeFixed, SizePreferred, ClosedHandCursor,
+    OpenHandCursor, ArrowCursor,
+)
 
-PREVIEW = 320
+PREVIEW = 400          # render size of a settled frame
+DRAG_PREVIEW = 240     # render size while a handle is dragged
+HANDLE_RADIUS = 10.0   # grab radius in widget pixels
+
+GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 
 
-class Viewer(QLabel):
-    """Drag to orbit, wheel to zoom. Calls back on change."""
+def package_dir():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def sample_model_path():
+    """The bundled rigged figure, if this copy ships one."""
+    for rel in (("assets", "female_rigged.glb"),
+                ("..", "assets", "female_rigged.glb")):
+        p = os.path.normpath(os.path.join(package_dir(), *rel))
+        if os.path.exists(p):
+            return p
+    return ""
+
+
+def _bgra_to_qimage(buf, size):
+    img = QtGui.QImage(buf, size, size, size * 4, Format_ARGB32)
+    return img.copy()
+
+
+class Viewport(QtWidgets.QWidget):
+    """Shows the rendered frame and the grab handles on top of it."""
 
     def __init__(self, owner):
-        super().__init__()
+        super(Viewport, self).__init__()
         self.owner = owner
-        self.setMinimumSize(PREVIEW, PREVIEW)
-        self.setAlignment(Qt.AlignCenter)
+        self._pixmap = None
+        self._screens = {}
+        self._size = PREVIEW
+        self._scale = 1.0
+        self._off = (0.0, 0.0)
+        self._mode = None
         self._last = None
+        self.setMinimumSize(240, 240)
+        self.setSizePolicy(SizeExpanding, SizeExpanding)
+        self.setMouseTracking(True)
+        self.setCursor(ArrowCursor)
+        try:
+            self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        except Exception:
+            self.setFocusPolicy(Qt.StrongFocus)
 
-    def mousePressEvent(self, e):
-        self._last = e.pos()
+    # ------------------------------------------------------------------
+    def set_frame(self, pixmap, screens, size):
+        self._pixmap = pixmap
+        self._screens = screens
+        self._size = size
+        self.update()
 
-    def mouseMoveEvent(self, e):
+    def clear(self):
+        self._pixmap = None
+        self._screens = {}
+        self.update()
+
+    # ------------------------------------------------------------------
+    def _layout(self):
+        w = max(self.width(), 1)
+        h = max(self.height(), 1)
+        side = min(w, h)
+        scale = float(side) / max(self._size, 1)
+        return scale, ((w - side) * 0.5, (h - side) * 0.5), side
+
+    def _to_image(self, pos):
+        scale, off, side = self._layout()
+        if scale <= 0:
+            return (0.0, 0.0)
+        return ((pos.x() - off[0]) / scale, (pos.y() - off[1]) / scale)
+
+    def _handle_at(self, pos):
+        scale, off, side = self._layout()
+        best = None
+        best_d = HANDLE_RADIUS
+        for name, (sx, sy, _depth) in self._screens.items():
+            wx = off[0] + sx * scale
+            wy = off[1] + sy * scale
+            d = ((wx - pos.x()) ** 2 + (wy - pos.y()) ** 2) ** 0.5
+            if d <= best_d:
+                best, best_d = name, d
+        return best
+
+    # ------------------------------------------------------------------
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.fillRect(self.rect(), QtGui.QColor(34, 35, 39))
+        if self._pixmap is None:
+            painter.setPen(QtGui.QColor(140, 140, 150))
+            painter.drawText(self.rect(), AlignCenter,
+                             "Load a rigged .glb to start")
+            painter.end()
+            return
+
+        scale, off, side = self._layout()
+        self._scale, self._off = scale, off
+        painter.setRenderHint(SmoothPixmap, True)
+        target = QtCore.QRectF(off[0], off[1], side, side)
+        source = QtCore.QRectF(0, 0, self._size, self._size)
+        painter.drawPixmap(target, self._pixmap, source)
+
+        # grab handles
+        painter.setRenderHint(Antialiasing, True)
+        current = self.owner.current_joint
+        locked = self.owner.locked
+        for name, (sx, sy, _depth) in self._screens.items():
+            wx = off[0] + sx * scale
+            wy = off[1] + sy * scale
+            if name == current:
+                fill = QtGui.QColor(255, 205, 70)
+            elif name in locked:
+                fill = QtGui.QColor(120, 220, 255)
+            else:
+                fill = QtGui.QColor(246, 246, 248)
+            painter.setBrush(QtGui.QBrush(fill))
+            painter.setPen(QtGui.QPen(QtGui.QColor(20, 20, 24, 200), 1))
+            if name in locked:
+                painter.drawRect(QtCore.QRectF(wx - 4, wy - 4, 8, 8))
+            else:
+                painter.drawEllipse(QtCore.QPointF(wx, wy), 4.5, 4.5)
+        painter.end()
+
+    # ------------------------------------------------------------------
+    def mousePressEvent(self, event):
+        if self._pixmap is None:
+            return
+        if event.button() == LeftButton:
+            name = self._handle_at(event.pos())
+            if name:
+                self._mode = "pose"
+                self.setCursor(ClosedHandCursor)
+                self.owner.begin_drag(name)
+                return
+            self._mode = "orbit"
+            self._last = event.pos()
+            self.setCursor(ClosedHandCursor)
+        elif event.button() in (MiddleButton, RightButton):
+            self._mode = "pan"
+            self._last = event.pos()
+            self.setCursor(ClosedHandCursor)
+
+    def mouseMoveEvent(self, event):
+        if self._mode is None:
+            if self._pixmap is not None and self._handle_at(event.pos()):
+                self.setCursor(OpenHandCursor)
+            else:
+                self.setCursor(ArrowCursor)
+            return
+        if self._mode == "pose":
+            self.owner.drag_to(*self._to_image(event.pos()))
+            return
         if self._last is None:
             return
-        d = e.pos() - self._last
-        self._last = e.pos()
-        self.owner.orbit(d.x() * 0.5, d.y() * 0.5)
+        dx = event.pos().x() - self._last.x()
+        dy = event.pos().y() - self._last.y()
+        self._last = event.pos()
+        if self._mode == "orbit":
+            self.owner.orbit(dx * 0.45, -dy * 0.45)
+        elif self._mode == "pan":
+            self.owner.pan(dx, dy)
 
-    def mouseReleaseEvent(self, _):
+    def mouseReleaseEvent(self, _event):
+        if self._mode == "pose":
+            self.owner.end_drag()
+        self._mode = None
         self._last = None
+        self.setCursor(ArrowCursor)
 
-    def wheelEvent(self, e):
-        step = 1.1 if e.angleDelta().y() > 0 else 1 / 1.1
-        self.owner.zoom_by(step)
+    def wheelEvent(self, event):
+        if self._pixmap is None:
+            return
+        steps = event.angleDelta().y() / 120.0
+        if steps:
+            self.owner.zoom_by(1.12 ** steps)
+
+    def doubleClickEvent(self, _event):
+        self.owner.reset_view()
 
 
 class PoseDocker(DockWidget):
+    """CSP-style 3D figure reference for Krita."""
+
     def __init__(self):
-        super().__init__()
-        self.setWindowTitle("Figure Pose Reference")
+        super(PoseDocker, self).__init__()
+        self.setWindowTitle("3D Figure Pose")
         self.model = None
-        self.pose = {}                 # joint name -> [rx, ry, rz] degrees
-        self.yaw, self.pitch, self.zoom = 30.0, 10.0, 1.0
-        self.center, self.radius = np.zeros(3), 1.0
+        self.rig = None
+        self.pose = {}
+        self.props = {"height": 1.0, "heads": 0.0}
+        self.locked = set()
         self.current_joint = None
 
-        root = QWidget()
+        self.yaw, self.pitch, self.zoom, self.fov = 30.0, 6.0, 1.0, 35.0
+        self.pan_world = (0.0, 0.0, 0.0)
+        self.ik_bones = 2
+        self.ik_clamp = True
+
+        self._screens = {}
+        self._frame_size = PREVIEW
+        self._dragging = False
+        self._plane_point = None
+        self._plane_normal = (0.0, 0.0, -1.0)
+        self._timer = None
+        self._undo = []
+        self._loading_ui = False
+
+        self.store = presets.PresetStore()
+
+        root = QtWidgets.QWidget()
         self.setWidget(root)
-        layout = QVBoxLayout(root)
+        outer = QtWidgets.QVBoxLayout(root)
+        outer.setContentsMargins(4, 4, 4, 4)
+        outer.setSpacing(4)
 
-        row = QHBoxLayout()
-        self.load_btn = QPushButton("Load .glb")
+        # ---------------- toolbar ----------------
+        bar = QtWidgets.QHBoxLayout()
+        bar.setSpacing(4)
+        self.load_btn = QtWidgets.QPushButton("Load .glb")
+        self.load_btn.setToolTip("Load a rigged .glb figure")
         self.load_btn.clicked.connect(self.load_file)
-        self.reset_pose_btn = QPushButton("Reset pose")
-        self.reset_pose_btn.clicked.connect(self.reset_pose)
-        self.reset_cam_btn = QPushButton("Reset view")
-        self.reset_cam_btn.clicked.connect(self.reset_view)
-        for b in (self.load_btn, self.reset_pose_btn, self.reset_cam_btn):
-            row.addWidget(b)
-        layout.addLayout(row)
+        self.sample_btn = QtWidgets.QPushButton("Sample")
+        self.sample_btn.setToolTip("Load the bundled rigged figure")
+        self.sample_btn.clicked.connect(self.load_sample)
+        self.save_btn = QtWidgets.QPushButton("Save pose")
+        self.save_btn.clicked.connect(self.save_pose)
+        self.loadpose_btn = QtWidgets.QPushButton("Load pose")
+        self.loadpose_btn.clicked.connect(self.open_pose)
+        self.undo_btn = QtWidgets.QPushButton("Undo")
+        self.undo_btn.clicked.connect(self.undo)
+        for b in (self.load_btn, self.sample_btn, self.save_btn,
+                  self.loadpose_btn, self.undo_btn):
+            bar.addWidget(b)
+        outer.addLayout(bar)
 
-        self.viewer = Viewer(self)
-        layout.addWidget(self.viewer, 1)
+        # ---------------- viewport ----------------
+        self.viewport = Viewport(self)
+        outer.addWidget(self.viewport, 1)
 
-        self.joint_list = QListWidget()
-        self.joint_list.setMaximumHeight(110)
-        self.joint_list.currentTextChanged.connect(self.select_joint)
-        layout.addWidget(self.joint_list)
+        self._loading_ui = True
+        # ---------------- tabs ----------------
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_pose_tab(), "Pose")
+        self.tabs.addTab(self._build_hands_tab(), "Hands")
+        self.tabs.addTab(self._build_camera_tab(), "Camera")
+        self.tabs.addTab(self._build_body_tab(), "Body")
+        self.tabs.addTab(self._build_canvas_tab(), "Canvas")
+        outer.addWidget(self.tabs)
+        self._loading_ui = False
 
+        self.status = QtWidgets.QLabel("Load a rigged .glb, or press Sample.")
+        self.status.setWordWrap(True)
+        outer.addWidget(self.status)
+
+        self._update_enabled()
+        self._install_shortcuts()
+        QtCore.QTimer.singleShot(0, self._autoload)
+
+    # ------------------------------------------------------------------
+    # construction helpers
+    # ------------------------------------------------------------------
+    def _slider_row(self, grid, row, label, lo, hi, value, callback, suffix=""):
+        name = QtWidgets.QLabel(label)
+        slider = QtWidgets.QSlider(Horizontal)
+        slider.setRange(lo, hi)
+        slider.setValue(value)
+        readout = QtWidgets.QLabel(str(value) + suffix)
+        readout.setMinimumWidth(38)
+        readout.setAlignment(AlignRight)
+
+        def on_change(_v, s=slider, r=readout, sfx=suffix, cb=callback):
+            r.setText(str(s.value()) + sfx)
+            if not self._loading_ui:
+                cb(s.value())
+
+        slider.valueChanged.connect(on_change)
+        grid.addWidget(name, row, 0)
+        grid.addWidget(slider, row, 1)
+        grid.addWidget(readout, row, 2)
+        return slider
+
+    def _build_pose_tab(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        layout.setSpacing(5)
+
+        self.joint_tree = QtWidgets.QTreeWidget()
+        self.joint_tree.setHeaderLabels(["Joint", "Locked"])
+        self.joint_tree.setRootIsDecorated(True)
+        self.joint_tree.setMaximumHeight(150)
+        self.joint_tree.itemSelectionChanged.connect(self._on_joint_selected)
+        layout.addWidget(self.joint_tree)
+
+        box = QtWidgets.QGroupBox("Rotation (degrees)")
+        grid = QtWidgets.QGridLayout(box)
         self.axis_sliders = []
-        box = QGroupBox("Joint rotation (degrees)")
-        vb = QVBoxLayout(box)
-        for axis in ("X", "Y", "Z"):
-            lbl = QLabel(axis)
-            s = QSlider(Qt.Horizontal)
-            s.setRange(-180, 180)
-            s.setValue(0)
-            s.valueChanged.connect(self.on_slider)
-            r = QHBoxLayout()
-            r.addWidget(lbl)
-            r.addWidget(s)
-            vb.addLayout(r)
+        for row, axis in enumerate("XYZ"):
+            s = self._slider_row(grid, row, axis, -180, 180, 0,
+                                 lambda _v, r=row: self._on_axis_slider(r),
+                                 u"\u00b0")
             self.axis_sliders.append(s)
         layout.addWidget(box)
 
-        self.export_btn = QPushButton("Export as new layer")
-        self.export_btn.clicked.connect(self.export_layer)
-        layout.addWidget(self.export_btn)
+        row = QtWidgets.QHBoxLayout()
+        self.lock_box = QtWidgets.QCheckBox("Lock joint (pivot)")
+        self.lock_box.setToolTip("A locked joint never rotates when you drag "
+                                 "another one: it becomes the pivot")
+        self.lock_box.toggled.connect(self._on_lock_toggled)
+        row.addWidget(self.lock_box)
+        layout.addLayout(row)
 
-        self.status = QLabel("Load a rigged .glb to start.")
-        self.status.setWordWrap(True)
-        layout.addWidget(self.status)
-        self._refresh_enabled()
+        row2 = QtWidgets.QHBoxLayout()
+        self.reset_joint_btn = QtWidgets.QPushButton("Reset joint")
+        self.reset_joint_btn.clicked.connect(self.reset_joint)
+        self.reset_pose_btn = QtWidgets.QPushButton("Reset pose")
+        self.reset_pose_btn.clicked.connect(self.reset_pose)
+        self.mirror_btn = QtWidgets.QPushButton("Mirror L<->R")
+        self.mirror_btn.clicked.connect(self.mirror_pose)
+        for b in (self.reset_joint_btn, self.reset_pose_btn, self.mirror_btn):
+            row2.addWidget(b)
+        layout.addLayout(row2)
 
-    # ----- state
-    def _refresh_enabled(self):
-        has = self.model is not None
-        for w in (self.reset_pose_btn, self.reset_cam_btn, self.export_btn,
-                  self.joint_list, *self.axis_sliders):
-            w.setEnabled(has)
+        row3 = QtWidgets.QHBoxLayout()
+        row3.addWidget(QtWidgets.QLabel("Drag bends"))
+        self.ik_spin = QtWidgets.QSpinBox()
+        self.ik_spin.setRange(1, 4)
+        self.ik_spin.setValue(self.ik_bones)
+        self.ik_spin.setToolTip("How many bones above a dragged joint may "
+                                "rotate (2 is the natural arm/leg feel)")
+        self.ik_spin.valueChanged.connect(self._on_ik_bones)
+        row3.addWidget(self.ik_spin)
+        self.clamp_box = QtWidgets.QCheckBox("Limits")
+        self.clamp_box.setChecked(True)
+        self.clamp_box.setToolTip("Clamp joints to anatomical-ish ranges")
+        self.clamp_box.toggled.connect(self._on_clamp)
+        row3.addWidget(self.clamp_box)
+        row3.addStretch(1)
+        layout.addLayout(row3)
+        layout.addStretch(1)
+        return page
+
+    def _build_hands_tab(self):
+        page = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(page)
+        info = QtWidgets.QLabel("Grip presets pose every finger of the rig. "
+                                "Rigs without finger bones only curl the wrist.")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        grid = QtWidgets.QGridLayout()
+        self.grip_btns = []
+        for i, name in enumerate(GRIP_NAMES):
+            b = QtWidgets.QPushButton(name)
+            b.clicked.connect(lambda _=False, g=name: self.apply_grip(g))
+            grid.addWidget(b, i // 3, i % 3)
+            self.grip_btns.append(b)
+        layout.addLayout(grid)
+
+        body = QtWidgets.QGridLayout()
+        self.curl_slider = self._slider_row(body, 0, "Curl", 0, 100, 0,
+                                            self._on_curl, "%")
+        layout.addLayout(body)
+
+        row = QtWidgets.QHBoxLayout()
+        self.hand_side = QtWidgets.QComboBox()
+        self.hand_side.addItems(["Both hands", "Left", "Right"])
+        row.addWidget(self.hand_side)
+        self.release_btn = QtWidgets.QPushButton("Open hands")
+        self.release_btn.clicked.connect(lambda: self.apply_grip("Open"))
+        row.addWidget(self.release_btn)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        return page
+
+    def _build_camera_tab(self):
+        page = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(page)
+        self.yaw_slider = self._slider_row(grid, 0, "Yaw", -180, 180,
+                                           int(self.yaw), self._on_camera, u"\u00b0")
+        self.pitch_slider = self._slider_row(grid, 1, "Pitch", -89, 89,
+                                             int(self.pitch), self._on_camera, u"\u00b0")
+        self.zoom_slider = self._slider_row(grid, 2, "Zoom", 25, 400, 100,
+                                            self._on_camera, "%")
+        self.fov_slider = self._slider_row(grid, 3, "Lens", 15, 90, int(self.fov),
+                                           self._on_camera, "mm")
+        self.fov_slider.setToolTip("Field of view; the bundled camera default "
+                                   "matches a ~50 mm lens feel")
+        btn = QtWidgets.QPushButton("Reset view")
+        btn.clicked.connect(self.reset_view)
+        grid.addWidget(btn, 4, 0, 1, 3)
+        grid.setRowStretch(5, 1)
+        return page
+
+    def _build_body_tab(self):
+        page = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(page)
+        self.height_slider = self._slider_row(grid, 0, "Height", 70, 140, 100,
+                                              self._on_body, "%")
+        self.heads_slider = self._slider_row(grid, 1, "Heads tall", 40, 100, 70,
+                                             self._on_body, "")
+        hint = QtWidgets.QLabel("Height scales the whole figure; heads tall "
+                                "stretches the legs and torso for a different "
+                                "head-to-body ratio.")
+        hint.setWordWrap(True)
+        grid.addWidget(hint, 2, 0, 1, 3)
+        btn = QtWidgets.QPushButton("Reset body")
+        btn.clicked.connect(self.reset_body)
+        grid.addWidget(btn, 3, 0, 1, 3)
+        grid.setRowStretch(4, 1)
+        return page
+
+    def _build_canvas_tab(self):
+        page = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(page)
+
+        grid.addWidget(QtWidgets.QLabel("Size (px)"), 0, 0)
+        self.size_spin = QtWidgets.QSpinBox()
+        self.size_spin.setRange(256, 4096)
+        self.size_spin.setSingleStep(128)
+        self.size_spin.setValue(1024)
+        grid.addWidget(self.size_spin, 0, 1)
+
+        grid.addWidget(QtWidgets.QLabel("Style"), 1, 0)
+        self.mode_combo = QtWidgets.QComboBox()
+        self.mode_combo.addItems(["Shaded", "Silhouette"])
+        self.mode_combo.currentIndexChanged.connect(lambda _i: self._schedule())
+        grid.addWidget(self.mode_combo, 1, 1)
+
+        grid.addWidget(QtWidgets.QLabel("Layer"), 2, 0)
+        self.layer_name = QtWidgets.QLineEdit("Figure reference")
+        grid.addWidget(self.layer_name, 2, 1)
+
+        self.send_btn = QtWidgets.QPushButton("Send to layer")
+        self.send_btn.setToolTip("Replaces the named layer, or adds it")
+        self.send_btn.clicked.connect(self.export_layer)
+        grid.addWidget(self.send_btn, 3, 0, 1, 2)
+
+        self.newdoc_btn = QtWidgets.QPushButton("New document + send")
+        self.newdoc_btn.clicked.connect(self.export_new_document)
+        grid.addWidget(self.newdoc_btn, 4, 0, 1, 2)
+
+        hint = QtWidgets.QLabel("The reference lands on its own layer, centred. "
+                                "Paint on a layer above it.")
+        hint.setWordWrap(True)
+        grid.addWidget(hint, 5, 0, 1, 2)
+        grid.setRowStretch(6, 1)
+        return page
+
+    def _install_shortcuts(self):
+        try:
+            self._undo_shortcut = QtGui.QShortcut(
+                QtGui.QKeySequence("Ctrl+Z"), self.viewport)
+            self._undo_shortcut.activated.connect(self.undo)
+        except Exception:
+            self._undo_shortcut = None
+
+    # ------------------------------------------------------------------
+    # loading
+    # ------------------------------------------------------------------
+    def _autoload(self):
+        path = self.store.last_model()
+        if path and os.path.exists(path):
+            self.load_model(path, quiet=True)
+            return
+        sample = sample_model_path()
+        if sample:
+            self.load_model(sample, quiet=True)
+
+    def load_sample(self):
+        path = sample_model_path()
+        if not path:
+            self._say("No bundled .glb next to the plugin; use Load .glb.")
+            return
+        self.load_model(path)
 
     def load_file(self):
-        path, _ = QFileDialog.getOpenFileName(None, "Open GLB", "", "GLB (*.glb)")
-        if not path:
-            return
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            None, "Open rigged figure", "", "glTF binary (*.glb)")
+        if path:
+            self.load_model(path)
+
+    def load_model(self, path, quiet=False):
         try:
-            self.model = load_glb(path)
-        except Exception as exc:  # show the reason instead of crashing Krita
-            QMessageBox.warning(None, "Could not load", str(exc))
+            model = glb.load_glb(path)
+            rig = posemod.Rig(model)
+        except Exception as exc:
+            if not quiet:
+                QtWidgets.QMessageBox.warning(None, "Could not load",
+                                              "%s\n\n%s" % (path, exc))
+            self._say("Could not load %s" % os.path.basename(path))
             return
+        self.model, self.rig = model, rig
         self.pose = {}
-        self.center, self.radius = model_bounds(self.model)
-        names = []
-        for skin in self.model["skins"]:
-            names += [n for n in skin["names"] if n not in names]
-        self.joint_list.clear()
-        self.joint_list.addItems(names)
-        if names:
-            self.joint_list.setCurrentRow(0)
-        n_skins = len(self.model["skins"])
-        self.status.setText(f"Loaded. {len(names)} joints in {n_skins} skin(s)."
-                            if n_skins else "Loaded (no rig: static reference only).")
-        self._refresh_enabled()
+        self.locked = set()
+        self.current_joint = None
+        self.props = {"height": 1.0, "heads": 0.0}
+        self.pan_world = (0.0, 0.0, 0.0)
+        self.store.set_last_model(path)
+        self._rebuild_joint_tree()
+        self._sync_sliders()
+        self._loading_ui = True
+        self.heads_slider.setValue(int(round(max(4.0, min(10.0, rig.base_heads)) * 10)))
+        self._loading_ui = False
+        self._update_enabled()
         self.reset_view()
+        fingers = len(rig.finger_names)
+        self._say("%s - %d joints, %d finger bones, %.1f heads tall"
+                  % (os.path.basename(path), len(rig.joint_names), fingers,
+                     rig.base_heads))
 
-    def select_joint(self, name):
-        self.current_joint = name or None
-        vals = self.pose.get(name, [0, 0, 0]) if name else [0, 0, 0]
-        for s, v in zip(self.axis_sliders, vals):
-            s.blockSignals(True)
-            s.setValue(int(round(v)))
-            s.blockSignals(False)
-
-    def on_slider(self, _):
-        if not self.current_joint:
+    def _rebuild_joint_tree(self):
+        self.joint_tree.clear()
+        if not self.rig:
             return
-        self.pose[self.current_joint] = [s.value() for s in self.axis_sliders]
-        self.render()
+        groups = {}
+        for name in self.rig.joint_names:
+            groups.setdefault(posemod.joint_group(name), []).append(name)
+        for group in posemod.GROUP_ORDER:
+            names = groups.get(group)
+            if not names:
+                continue
+            top = QtWidgets.QTreeWidgetItem([group, ""])
+            try:
+                top.setFlags(top.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+            except Exception:
+                try:
+                    top.setFlags(top.flags() & ~Qt.ItemIsSelectable)
+                except Exception:
+                    pass
+            self.joint_tree.addTopLevelItem(top)
+            for name in sorted(names):
+                child = QtWidgets.QTreeWidgetItem([name, ""])
+                child.setData(0, UserRole, name)
+                top.addChild(child)
+        self.joint_tree.expandAll()
 
-    def reset_pose(self):
-        self.pose = {}
-        self.select_joint(self.current_joint)
-        self.render()
+    # ------------------------------------------------------------------
+    # rendering
+    # ------------------------------------------------------------------
+    def _view(self, size):
+        if not self.rig:
+            return None
+        center, radius = self.rig.frame(self.props)
+        center = linalg.add(center, self.pan_world)
+        return render.View(center, radius, self.yaw, self.pitch, self.zoom, self.fov)
 
-    def reset_view(self):
-        self.yaw, self.pitch, self.zoom = 30.0, 10.0, 1.0
-        self.render()
+    def mode(self):
+        return "silhouette" if self.mode_combo.currentIndex() == 1 else "shaded"
+
+    def _schedule(self):
+        if self._timer is None:
+            self._timer = QtCore.QTimer(self)
+            self._timer.setSingleShot(True)
+            self._timer.timeout.connect(self._render)
+        self._timer.start(16)
+
+    def _render(self):
+        if not self.rig:
+            return
+        size = DRAG_PREVIEW if self._dragging else PREVIEW
+        try:
+            view = self._view(size)
+            buf, covered, screens = render.render(
+                self.rig, self.pose, self.props, view, size, mode=self.mode())
+        except Exception:
+            self._say("Render failed: " + traceback.format_exc(limit=2)
+                      .replace("\n", " ")[:300])
+            return
+        self._frame_size = size
+        self._screens = screens
+        pixmap = QtWidgets.QPixmap.fromImage(_bgra_to_qimage(buf, size))
+        self.viewport.set_frame(pixmap, screens, size)
+        self.status.setText("%d joints - %d px covered - drag a dot to pose, "
+                            "drag empty space to orbit"
+                            % (len(self.rig.joint_names), covered))
+
+    def _say(self, text):
+        self.status.setText(text)
+
+    # ------------------------------------------------------------------
+    # posing interaction
+    # ------------------------------------------------------------------
+    def begin_drag(self, name):
+        if not self.rig:
+            return
+        self._push_undo()
+        self.current_joint = name
+        self._select_in_tree(name)
+        self._sync_sliders()
+        worlds = self.rig.joint_worlds(self.pose, self.props)
+        self._plane_point = worlds.get(name, (0.0, 0.0, 0.0))
+        view = self._view(self._frame_size)
+        if view:
+            self._plane_normal = linalg.normalize(
+                linalg.sub(view.center, view.eye))
+        self._dragging = True
+        self._schedule()
+
+    def drag_to(self, ix, iy):
+        if not self.rig or not self.current_joint:
+            return
+        size = self._frame_size
+        view = self._view(size)
+        target = None
+        if view:
+            target = view.ray_to_plane(ix, iy, size, self._plane_point,
+                                       self._plane_normal)
+        if target is None:
+            return
+        touched = self.rig.solve_ik(self.pose, self.props, self.current_joint,
+                                    target, max_bones=self.ik_bones,
+                                    locked=self.locked)
+        if touched and self.ik_clamp:
+            posemod.clamp_pose(self.pose, set(touched))
+        self._schedule()
+        self._sync_sliders()
+
+    def end_drag(self):
+        self._dragging = False
+        self._sync_sliders()
+        self._schedule()
 
     def orbit(self, dyaw, dpitch):
-        self.yaw = (self.yaw + dyaw) % 360
-        self.pitch = float(np.clip(self.pitch + dpitch, -89, 89))
-        self.render()
+        self.yaw = (self.yaw + dyaw) % 360.0
+        if self.yaw > 180:
+            self.yaw -= 360
+        self.pitch = max(-89.0, min(89.0, self.pitch + dpitch))
+        self._loading_ui = True
+        self.yaw_slider.setValue(int(round(self.yaw)))
+        self.pitch_slider.setValue(int(round(self.pitch)))
+        self._loading_ui = False
+        self._schedule()
+
+    def pan(self, dx, dy):
+        if not self.rig:
+            return
+        size = self._frame_size
+        view = self._view(size)
+        if not view:
+            return
+        forward = linalg.normalize(linalg.sub(view.center, view.eye))
+        right = linalg.normalize(linalg.cross(forward, (0.0, 1.0, 0.0)))
+        up = linalg.cross(right, forward)
+        per_px = (2.0 * view.dist * 0.5) / max(size, 1)
+        per_px = view.radius * 2.4 / max(size, 1)
+        shift = linalg.add(linalg.scale(right, -dx * per_px),
+                           linalg.scale(up, dy * per_px))
+        self.pan_world = linalg.add(self.pan_world, shift)
+        self._schedule()
 
     def zoom_by(self, factor):
-        self.zoom = float(np.clip(self.zoom * factor, 0.2, 5.0))
-        self.render()
+        self.zoom = max(0.25, min(4.0, self.zoom * factor))
+        self._loading_ui = True
+        self.zoom_slider.setValue(int(round(self.zoom * 100)))
+        self._loading_ui = False
+        self._schedule()
 
-    # ----- rendering
-    def _rgba_to_qimage(self, img, size):
-        data = to_premultiplied_bgra8(img).tobytes()  # keep alive until copied
-        qimg = QImage(data, size, size, size * 4, QImage.Format_ARGB32)
-        return qimg.copy()
+    def reset_view(self):
+        self.yaw, self.pitch, self.zoom, self.fov = 30.0, 6.0, 1.0, 35.0
+        self.pan_world = (0.0, 0.0, 0.0)
+        self._loading_ui = True
+        self.yaw_slider.setValue(30)
+        self.pitch_slider.setValue(6)
+        self.zoom_slider.setValue(100)
+        self.fov_slider.setValue(35)
+        self._loading_ui = False
+        self._schedule()
 
-    def render(self):
-        if self.model is None:
+    # ------------------------------------------------------------------
+    # joint / slider plumbing
+    # ------------------------------------------------------------------
+    def _select_in_tree(self, name):
+        for i in range(self.joint_tree.topLevelItemCount()):
+            top = self.joint_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                child = top.child(j)
+                if child.data(0, UserRole) == name:
+                    self._loading_ui = True
+                    self.joint_tree.setCurrentItem(child)
+                    self._loading_ui = False
+                    return
+
+    def _on_joint_selected(self):
+        if self._loading_ui:
             return
-        img = render_pose(self.model, self.pose, PREVIEW, self.yaw, self.pitch,
-                          self.zoom, self.center, self.radius)
-        self.viewer.setPixmap(QPixmap.fromImage(self._rgba_to_qimage(img, PREVIEW)))
+        item = self.joint_tree.currentItem()
+        name = item.data(0, UserRole) if item is not None else None
+        if not name:
+            return
+        self.current_joint = name
+        self._sync_sliders()
+        self.viewport.update()
+
+    def _sync_sliders(self):
+        name = self.current_joint
+        if not self.rig or not name:
+            return
+        rx, ry, rz = self.rig.euler_of(self.pose, name)
+        self._loading_ui = True
+        for slider, value in zip(self.axis_sliders, (rx, ry, rz)):
+            slider.setValue(int(round(max(-180, min(180, value)))))
+        self.lock_box.setChecked(name in self.locked)
+        self._loading_ui = False
+
+    def _on_axis_slider(self, _index):
+        if not self.rig or not self.current_joint or self._loading_ui:
+            return
+        rx, ry, rz = [s.value() for s in self.axis_sliders]
+        value = linalg.euler_xyz_to_mat3(rx, ry, rz)
+        if value != linalg.IDENTITY3:
+            self.pose[self.current_joint] = value
+        else:
+            self.pose.pop(self.current_joint, None)
+        self._schedule()
+        self.viewport.update()
+
+    def _on_lock_toggled(self, on):
+        if self._loading_ui or not self.current_joint:
+            return
+        if on:
+            self.locked.add(self.current_joint)
+        else:
+            self.locked.discard(self.current_joint)
+        self._update_tree_locks()
+        self.viewport.update()
+
+    def _update_tree_locks(self):
+        for i in range(self.joint_tree.topLevelItemCount()):
+            top = self.joint_tree.topLevelItem(i)
+            for j in range(top.childCount()):
+                child = top.child(j)
+                name = child.data(0, UserRole)
+                child.setText(1, "lock" if name in self.locked else "")
+
+    def _on_ik_bones(self, value):
+        self.ik_bones = int(value)
+
+    def _on_clamp(self, on):
+        self.ik_clamp = bool(on)
+
+    def reset_joint(self):
+        if not self.current_joint:
+            return
+        self._push_undo()
+        self.pose.pop(self.current_joint, None)
+        self._sync_sliders()
+        self._schedule()
+
+    def reset_pose(self):
+        if not self.rig:
+            return
+        self._push_undo()
+        self.pose = {}
+        self._sync_sliders()
+        self._schedule()
+
+    def mirror_pose(self):
+        if not self.rig:
+            return
+        self._push_undo()
+        self.pose = self.rig.mirror_pose(self.pose)
+        self._sync_sliders()
+        self._schedule()
+
+    # ------------------------------------------------------------------
+    # hands
+    # ------------------------------------------------------------------
+    def _hand_side(self):
+        index = self.hand_side.currentIndex()
+        return None if index == 0 else ("L" if index == 1 else "R")
+
+    def apply_grip(self, grip):
+        if not self.rig:
+            return
+        if not self.rig.has_fingers():
+            self._say("This rig has no finger bones - grip presets need a rig "
+                      "with fingers (see tools/rig_fingers.py).")
+            return
+        self._push_undo()
+        side = self._hand_side()
+        names = self.rig.apply_grip(self.pose, grip, 1.0, side)
+        self._loading_ui = True
+        self.curl_slider.setValue(0)
+        self._loading_ui = False
+        self._sync_sliders()
+        self._schedule()
+        self._say("%s grip applied to %d bones" % (grip, len(names)))
+
+    def _on_curl(self, value):
+        if not self.rig or not self.rig.has_fingers():
+            return
+        side = self._hand_side()
+        for name in list(self.pose.keys()):
+            info = posemod.finger_of(name)
+            if info and (side is None or info[0] == side):
+                self.pose.pop(name, None)
+        self.rig.apply_grip(self.pose, "Fist", float(value) / 100.0, side)
+        self._schedule()
+
+    # ------------------------------------------------------------------
+    # camera / body
+    # ------------------------------------------------------------------
+    def _on_camera(self, _value):
+        self.yaw = float(self.yaw_slider.value())
+        self.pitch = float(self.pitch_slider.value())
+        self.zoom = max(0.25, self.zoom_slider.value() / 100.0)
+        self.fov = float(self.fov_slider.value())
+        self._schedule()
+
+    def _on_body(self, _value):
+        self.props = {"height": self.height_slider.value() / 100.0,
+                      "heads": self.heads_slider.value() / 10.0}
+        self._schedule()
+
+    def reset_body(self):
+        self.props = {"height": 1.0, "heads": 0.0}
+        if self.rig:
+            self.heads_slider.setValue(
+                int(round(max(4.0, min(10.0, self.rig.base_heads)) * 10)))
+        self._loading_ui = True
+        self.height_slider.setValue(100)
+        self._loading_ui = False
+        self._schedule()
+
+    # ------------------------------------------------------------------
+    # presets
+    # ------------------------------------------------------------------
+    def _camera_dict(self):
+        return {"yaw": self.yaw, "pitch": self.pitch, "zoom": self.zoom,
+                "fov": self.fov, "pan": list(self.pan_world)}
+
+    def save_pose(self):
+        if not self.rig:
+            return
+        name, ok = QtWidgets.QInputDialog.getText(None, "Save pose",
+                                                  "Pose name:", text="Pose")
+        if not ok or not name.strip():
+            return
+        payload = {"pose": posemod.pose_to_json(self.pose),
+                   "camera": self._camera_dict(),
+                   "body": dict(self.props),
+                   "model": os.path.basename(self.store.last_model() or "")}
+        if self.store.put(name.strip(), payload):
+            self._say('Saved pose "%s"' % name.strip())
+        else:
+            self._say("Could not write %s" % self.store.path)
+
+    def open_pose(self):
+        if not self.rig:
+            return
+        names = self.store.names()
+        if not names:
+            self._say("No saved poses yet - pose the figure and press Save pose.")
+            return
+        name, ok = QtWidgets.QInputDialog.getItem(None, "Load pose", "Pose:",
+                                                  names, 0, False)
+        if not ok or not name:
+            return
+        self.apply_preset(name)
+
+    def apply_preset(self, name):
+        payload = self.store.get(name)
+        if not payload:
+            return
+        self._push_undo()
+        self.pose = posemod.pose_from_json(payload.get("pose"))
+        body = payload.get("body") or {}
+        self.props = {"height": float(body.get("height", 1.0)),
+                      "heads": float(body.get("heads", 0.0))}
+        cam = payload.get("camera") or {}
+        self.yaw = float(cam.get("yaw", self.yaw))
+        self.pitch = float(cam.get("pitch", self.pitch))
+        self.zoom = float(cam.get("zoom", self.zoom))
+        self.fov = float(cam.get("fov", self.fov))
+        pan = cam.get("pan") or [0.0, 0.0, 0.0]
+        self.pan_world = tuple(float(v) for v in pan)
+        self._loading_ui = True
+        self.yaw_slider.setValue(int(round(self.yaw)))
+        self.pitch_slider.setValue(int(round(self.pitch)))
+        self.zoom_slider.setValue(int(round(self.zoom * 100)))
+        self.fov_slider.setValue(int(round(self.fov)))
+        self.height_slider.setValue(int(round(self.props["height"] * 100)))
+        if self.props["heads"] > 0:
+            self.heads_slider.setValue(int(round(self.props["heads"] * 10)))
+        self._loading_ui = False
+        self._sync_sliders()
+        self._schedule()
+        self._say('Loaded pose "%s"' % name)
+
+    # ------------------------------------------------------------------
+    # undo
+    # ------------------------------------------------------------------
+    def _push_undo(self):
+        self._undo.append((dict(self.pose), dict(self.props)))
+        if len(self._undo) > 40:
+            self._undo.pop(0)
+
+    def undo(self):
+        if not self._undo:
+            self._say("Nothing to undo")
+            return
+        pose, props = self._undo.pop()
+        self.pose = pose
+        self.props = props
+        self._loading_ui = True
+        self.height_slider.setValue(int(round(props.get("height", 1.0) * 100)))
+        if props.get("heads", 0.0) > 0:
+            self.heads_slider.setValue(int(round(props["heads"] * 10)))
+        self._loading_ui = False
+        self._sync_sliders()
+        self._schedule()
+
+    # ------------------------------------------------------------------
+    # export to Krita
+    # ------------------------------------------------------------------
+    def _render_pixels(self, size):
+        view = self._view(size)
+        buf, covered, _screens = render.render(self.rig, self.pose, self.props,
+                                               view, size, mode=self.mode())
+        return buf, covered
+
+    def _doc_depth(self, doc):
+        try:
+            cs = doc.colorSpace()
+            model = cs.model()
+            depth = cs.depth()
+            return model, depth
+        except Exception:
+            pass
+        try:
+            return doc.colorModel(), doc.colorDepth()
+        except Exception:
+            return "RGBA", "U8"
+
+    def _pixel_bytes(self, buf, size, depth):
+        """8-bit premultiplied BGRA -> the document's channel depth."""
+        if depth == "U8":
+            return bytes(buf)
+        if depth == "U16":
+            data = bytearray(size * size * 8)
+            i = 0
+            for v in buf:
+                value = int(v) * 257
+                data[i] = value & 0xFF
+                data[i + 1] = (value >> 8) & 0xFF
+                i += 2
+            return bytes(data)
+        if depth in ("F16", "F32"):
+            import struct
+            code = "e" if depth == "F16" else "f"
+            out = bytearray()
+            pack = struct.Struct("<" + code).pack
+            for i in range(0, len(buf), 4):
+                b, g, r, a = buf[i], buf[i + 1], buf[i + 2], buf[i + 3]
+                out += pack(b / 255.0) + pack(g / 255.0) + \
+                    pack(r / 255.0) + pack(a / 255.0)
+            return bytes(out)
+        return bytes(buf)                                   # best effort
+
+    def _get_or_make_layer(self, doc, name):
+        try:
+            existing = doc.rootNode().findChildNodes(name, False, False)
+        except Exception:
+            existing = []
+        if existing:
+            return existing[0], False
+        node = doc.createNode(name, "paintlayer")
+        if node is None:
+            return None, True
+        root = doc.rootNode()
+        add = getattr(root, "addChildNode", None) or getattr(root, "addChild", None)
+        if add is not None:
+            add(node, None)
+        return node, True
 
     def export_layer(self):
-        if self.model is None:
+        if not self.rig:
+            self._say("Load a figure first.")
             return
         doc = Krita.instance().activeDocument()
         if doc is None:
-            QMessageBox.information(None, "No document", "Open a document first.")
+            self.export_new_document()
             return
-        w, h = doc.width(), doc.height()
-        size = max(w, h)
-        img = render_pose(self.model, self.pose, size, self.yaw, self.pitch,
-                          self.zoom, self.center, self.radius)
-        # Place the square render on a canvas-sized transparent layer, centred.
-        canvas = np.zeros((h, w, 4), np.uint8)
-        bgra = to_premultiplied_bgra8(img)
-        x0, y0 = (w - size) // 2, (h - size) // 2
-        canvas_y0, canvas_x0 = max(y0, 0), max(x0, 0)
-        src_y0, src_x0 = max(-y0, 0), max(-x0, 0)
-        hh = min(h, size) ; ww = min(w, size)
-        canvas[canvas_y0:canvas_y0 + hh, canvas_x0:canvas_x0 + ww] = \
-            bgra[src_y0:src_y0 + hh, src_x0:src_x0 + ww]
-        node = doc.createNode("Figure reference", "paintlayer")
-        doc.rootNode().addChild(node, None)
-        node.setPixelData(canvas.tobytes(), 0, 0, w, h)
-        doc.refreshProjection()
-        self.status.setText("Exported a reference layer to the document.")
+        model, depth = self._doc_depth(doc)
+        if model != "RGBA":
+            QtWidgets.QMessageBox.information(
+                None, "Unsupported image",
+                "The reference layer needs an RGBA (RGB + alpha) image. This "
+                "document is %s.\n\nConvert it, or use New document + send."
+                % (model or "unknown"))
+            return
 
+        size = int(self.size_spin.value())
+        self._say("Rendering %d px..." % size)
+        QtWidgets.QApplication.instance().processEvents()
+        buf, covered = self._render_pixels(size)
+        if covered <= 0:
+            self._say("Nothing to send: the figure is off screen.")
+            return
+        name = self.layer_name.text().strip() or "Figure reference"
+        node, _created = self._get_or_make_layer(doc, name)
+        if node is None:
+            self._say("Krita refused to create the layer.")
+            return
+        x = max(0, (doc.width() - size) // 2)
+        y = max(0, (doc.height() - size) // 2)
+        data = self._pixel_bytes(buf, size, depth)
+        ok = node.setPixelData(data, x, y, size, size)
+        doc.refreshProjection()
+        if ok:
+            self._say('Sent %d px to layer "%s" (%s).' % (size, name, depth))
+        else:
+            self._say("setPixelData failed - try an 8-bit RGBA document.")
+
+    def export_new_document(self):
+        if not self.rig:
+            self._say("Load a figure first.")
+            return
+        size = int(self.size_spin.value())
+        app = Krita.instance()
+        doc = app.createDocument(size, size, "Figure reference", "RGBA", "U8",
+                                 "", 300.0)
+        if doc is None:
+            self._say("Could not create a document.")
+            return
+        win = app.activeWindow()
+        if win is not None:
+            win.addView(doc)
+        self.export_layer()
+
+    # ------------------------------------------------------------------
+    def _update_enabled(self):
+        has = self.rig is not None
+        for w in (self.save_btn, self.loadpose_btn, self.mirror_btn,
+                  self.reset_pose_btn, self.send_btn, self.newdoc_btn,
+                  self.joint_tree, self.viewport):
+            w.setEnabled(True)
+        for w in (self.reset_joint_btn, *self.axis_sliders, self.lock_box,
+                  self.ik_spin, self.clamp_box, self.curl_slider,
+                  self.hand_side, self.release_btn, *self.grip_btns,
+                  self.height_slider, self.heads_slider):
+            w.setEnabled(has)
+        if not has:
+            self.viewport.clear()
+
+    # required by Krita
     def canvasChanged(self, canvas):
         pass
