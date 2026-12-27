@@ -198,6 +198,87 @@ assert figures, "the bundled figures are not found"
 assert all(os.path.exists(path) for _label, path in figures)
 print("figures: OK  (%s)" % ", ".join(label for label, _p in figures))
 
+# the picker: bundled figures first, then the models opened from elsewhere
+d = tempfile.mkdtemp()
+pick_store = presets.PresetStore(os.path.join(d, "poses.json"))
+assert pick_store.recents() == []
+pick_store.add_recent("/nowhere/gone.glb")
+pick_store.add_recent(figures[0][1])            # a bundled file, must not repeat
+pick_store.add_recent("/nowhere/gone.glb")      # newest first, no duplicates
+assert pick_store.recents()[:2] == ["/nowhere/gone.glb", figures[0][1]]
+choices = docker.figure_choices(pick_store)
+assert [p for _l, p in choices[:len(figures)]] == [p for _l, p in figures]
+assert len(choices) == len(figures), "a missing recent file must be skipped"
+assert len(set(os.path.abspath(p) for _l, p in choices)) == len(choices)
+
+
+class FakeCombo(object):
+    """Just enough QComboBox for the picker logic."""
+
+    def __init__(self):
+        self.items = []
+        self.index = -1
+        self.enabled = True
+
+    def clear(self):
+        self.items, self.index = [], -1
+
+    def addItem(self, text):
+        self.items.append(text)
+
+    def setEnabled(self, on):
+        self.enabled = on
+
+    def blockSignals(self, on):
+        return False
+
+    def currentIndex(self):
+        return self.index
+
+    def setCurrentIndex(self, i):
+        self.index = i
+
+    def currentText(self):
+        return self.items[self.index] if 0 <= self.index < len(self.items) else ""
+
+
+class FakeDocker(object):
+    _refresh_figures = docker.PoseDocker._refresh_figures
+    _sync_figure_box = docker.PoseDocker._sync_figure_box
+    _on_figure_chosen = docker.PoseDocker._on_figure_chosen
+
+    def __init__(self, store):
+        self.store = store
+        self.figure_box = FakeCombo()
+        self._figures = []
+        self.said = []
+        self.loaded = []
+
+    def _say(self, text):
+        self.said.append(text)
+
+    def load_model(self, path, quiet=False):
+        self.loaded.append(path)
+
+
+other = os.path.join(d, "mira.glb")
+open(other, "wb").write(open(figures[0][1], "rb").read()[:64])
+fake = FakeDocker(pick_store)
+fake.store.set_last_model(figures[1][1])
+fake._refresh_figures()
+assert fake.figure_box.items[:len(figures)] == [l for l, _p in figures]
+assert fake.figure_box.index == 1, fake.figure_box.index
+# choosing another figure loads it, re-choosing the loaded one does not
+fake._on_figure_chosen(0)
+assert fake.loaded == [figures[0][1]], fake.loaded
+fake.store.set_last_model(figures[0][1])
+fake._on_figure_chosen(0)
+assert len(fake.loaded) == 1 and "already loaded" in fake.said[-1]
+# a file the picker does not know leaves nothing selected
+fake._sync_figure_box(other)
+assert fake.figure_box.index == -1
+print("picker: OK  (%d entries, remembers the last figure)" % len(fake._figures))
+
 # Construction needs a QApplication; this environment can't create one
 # (offscreen platform unavailable), so we only verify the module imports and
 # exposes its constants here. In Krita the docker is constructed normally.

@@ -85,6 +85,28 @@ def bundled_figures():
     return out
 
 
+def figure_choices(store=None):
+    """[(label, path)] for the picker: bundled figures first, then recent files.
+
+    The models worth keeping one click away are usually not the bundled ones -
+    they are whatever rigged files you opened last - so the picker lists both.
+    """
+    out, seen = [], set()
+    for label, path in bundled_figures():
+        key = os.path.abspath(path)
+        seen.add(key)
+        out.append((label, path))
+    recents = store.recents() if store is not None else []
+    for path in recents:
+        key = os.path.abspath(path)
+        if key in seen or not os.path.exists(path):
+            continue
+        seen.add(key)
+        name = os.path.splitext(os.path.basename(path))[0]
+        out.append((name[:1].upper() + name[1:], path))
+    return out
+
+
 def sample_model_path():
     """The first bundled figure; any .glb/.gltf dropped in assets/ also works."""
     figures = bundled_figures()
@@ -341,28 +363,32 @@ class PoseDocker(DockWidget):
         outer.setContentsMargins(4, 4, 4, 4)
         outer.setSpacing(4)
 
+        # ---------------- figure picker ----------------
+        figure_row = QtWidgets.QHBoxLayout()
+        figure_row.setSpacing(4)
+        figure_row.addWidget(QtWidgets.QLabel("Figure"))
+        self.figure_box = QtWidgets.QComboBox()
+        self.figure_box.setToolTip("Bundled figures and the ones you opened last")
+        self.figure_box.setMinimumWidth(150)
+        self._figures = []
+        self.figure_box.activated.connect(self._on_figure_chosen)
+        figure_row.addWidget(self.figure_box, 1)
+        outer.addLayout(figure_row)
+
         # ---------------- toolbar ----------------
         bar = QtWidgets.QHBoxLayout()
         bar.setSpacing(4)
         self.load_btn = QtWidgets.QPushButton("Load .glb")
         self.load_btn.setToolTip("Load a rigged .glb figure")
         self.load_btn.clicked.connect(self.load_file)
-        self.figure_box = QtWidgets.QComboBox()
-        self.figure_box.setToolTip("Bundled figures")
-        self.figure_box.setMinimumWidth(120)
-        self._figures = bundled_figures()
-        for label, _path in self._figures:
-            self.figure_box.addItem(label)
-        self.figure_box.setEnabled(bool(self._figures))
-        self.figure_box.activated.connect(self._on_figure_chosen)
         self.save_btn = QtWidgets.QPushButton("Save pose")
         self.save_btn.clicked.connect(self.save_pose)
         self.loadpose_btn = QtWidgets.QPushButton("Load pose")
         self.loadpose_btn.clicked.connect(self.open_pose)
         self.undo_btn = QtWidgets.QPushButton("Undo")
         self.undo_btn.clicked.connect(self.undo)
-        for b in (self.figure_box, self.load_btn, self.save_btn,
-                  self.loadpose_btn, self.undo_btn):
+        for b in (self.load_btn, self.save_btn, self.loadpose_btn,
+                  self.undo_btn):
             bar.addWidget(b)
         outer.addLayout(bar)
 
@@ -385,6 +411,7 @@ class PoseDocker(DockWidget):
         self.status.setWordWrap(True)
         outer.addWidget(self.status)
 
+        self._refresh_figures()
         self._update_enabled()
         self._install_shortcuts()
         QtCore.QTimer.singleShot(0, self._autoload)
@@ -615,21 +642,40 @@ class PoseDocker(DockWidget):
 
     def _on_figure_chosen(self, index):
         if 0 <= index < len(self._figures):
-            self.load_model(self._figures[index][1])
+            path = self._figures[index][1]
+            if os.path.abspath(path) == os.path.abspath(self.store.last_model() or ""):
+                self._say("%s is already loaded." % self.figure_box.currentText())
+                return
+            self.load_model(path)
+
+    def _refresh_figures(self):
+        """Rebuild the picker from the bundled figures plus the recent files."""
+        self._figures = figure_choices(self.store)
+        blocked = self.figure_box.blockSignals(True)
+        self.figure_box.clear()
+        for label, _path in self._figures:
+            self.figure_box.addItem(label)
+        self.figure_box.setEnabled(bool(self._figures))
+        self.figure_box.blockSignals(blocked)
+        if self._figures:
+            self._sync_figure_box(self.store.last_model())
+        else:
+            self.figure_box.setCurrentIndex(-1)
 
     def _sync_figure_box(self, path):
-        """Show the chosen figure in the picker, or nothing for a loaded file."""
+        """Show the loaded figure in the picker, or nothing for an unknown one."""
         try:
-            target = os.path.abspath(path)
+            target = os.path.abspath(path or "")
         except Exception:
             return
-        for i, (_label, bundled) in enumerate(self._figures):
-            if os.path.abspath(bundled) == target:
+        for i, (_label, choice) in enumerate(self._figures):
+            if os.path.abspath(choice) == target:
                 if self.figure_box.currentIndex() != i:
                     self.figure_box.setCurrentIndex(i)
                 return
-        # a file from elsewhere: leave nothing selected rather than mislead
-        self.figure_box.setCurrentIndex(-1)
+        # a file the picker does not know: leave nothing selected than mislead
+        if path:
+            self.figure_box.setCurrentIndex(-1)
 
     def load_file(self):
         start = ""
@@ -659,7 +705,8 @@ class PoseDocker(DockWidget):
         self.props = {"height": 1.0, "heads": 0.0}
         self.pan_world = (0.0, 0.0, 0.0)
         self.store.set_last_model(path)
-        self._sync_figure_box(path)
+        self.store.add_recent(path)
+        self._refresh_figures()
         self._rebuild_joint_tree()
         self._sync_sliders()
         self._loading_ui = True

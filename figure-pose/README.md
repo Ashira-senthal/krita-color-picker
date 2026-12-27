@@ -13,16 +13,20 @@ No external dependencies: pure Python, runs on Krita 5 (PyQt5) and Krita 6
    - Windows: `%APPDATA%\\krita\\pykrita\\`
    - macOS: `~/Library/Application Support/krita/pykrita/`
 2. Restart Krita, then enable **3D Figure Pose** under Settings > Dockers.
-3. Pick a figure from the list in the toolbar, or press **Load .glb**.
+3. Choose a figure from the **Figure** list at the top of the docker, or press
+   **Load .glb**.
 
 ## Loading a rig
 Any rigged `.glb` or `.gltf` works (embedded or side-car buffers, one or more
 skins). Two ways in:
 
-- **Load .glb** and pick the file. The dialog remembers the last folder, and
-the last opened model is reloaded automatically next time.
-- Drop it into `assets/` and it appears in the figure list in the toolbar
-(anything that is not one of the bundled figures is listed by file name).
+- The **Figure** list holds every bundled figure followed by the models you
+opened from elsewhere (newest first, up to eight), so switching between the two
+or three you actually use is one click. It reopens the last figure you had when
+Krita starts.
+- **Load .glb** and pick the file. The dialog remembers the last folder.
+- Drop it into `assets/` and it joins the bundled figures (anything that is not
+one of the named ones is listed by file name).
 
 ### Bundled figures
 

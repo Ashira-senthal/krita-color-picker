@@ -75,3 +75,20 @@ class PresetStore(object):
     def set_last_model(self, path):
         self._load()["last_model"] = path or ""
         self._flush()
+
+    # ------------------------------------------------------------------
+    # the figures you actually open, so they stay one click away
+    # ------------------------------------------------------------------
+    def recents(self, limit=8):
+        out = [p for p in self._load().get("recents", []) if isinstance(p, str)]
+        return out[:limit]
+
+    def add_recent(self, path, limit=8):
+        """Put *path* first in the recent list (no duplicates, newest first)."""
+        path = path or ""
+        data = self._load()
+        items = [p for p in data.get("recents", []) if p and p != path]
+        if path:
+            items.insert(0, path)
+        data["recents"] = items[:limit]
+        return self._flush()
