@@ -32,18 +32,18 @@ from .qtcompat import (
     OpenHandCursor, ArrowCursor, QPixmap,
 )
 
-PREVIEW = 400          # render size of a settled frame
-DRAG_PREVIEW = 240     # render size while a handle is dragged
-MIN_PREVIEW = 140      # never drop below this while dragging
+PREVIEW = 320          # render size of a settled frame
+DRAG_PREVIEW = 200     # render size while a handle is dragged
+MIN_PREVIEW = 120      # never drop below this while dragging
 HANDLE_RADIUS = 12.0   # grab radius in widget pixels
-DRAG_MIN_AREA = 0.35   # skip triangles this small (px^2) while dragging
+DRAG_MIN_AREA = 0.5    # skip triangles this small (px^2) while dragging
 FRAME_BUDGET = 0.030   # aim for this long per drag frame, in seconds
 # Hard triangle ceilings, so the cost of a drag frame does not depend on how
 # dense the loaded model is: a 1M-triangle figure previews with the same few
 # thousand triangles as a 20k one.
-DRAG_TRIS = 5000
-SETTLE_TRIS = 14000
-MIN_SETTLE_TRIS = 4000
+DRAG_TRIS = 3000
+SETTLE_TRIS = 8000
+MIN_SETTLE_TRIS = 2000
 
 GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 

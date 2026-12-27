@@ -340,7 +340,7 @@ class Rig(object):
         return self._globals(pose, props)
 
     def joint_worlds(self, pose=None, props=None):
-        g = self._globals(pose, props)
+        g = self.globals(pose, props)
         return dict((self.names[ni], linalg.translation_of(g[ni]))
                     for ni in self.joint_nodes)
 
