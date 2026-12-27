@@ -52,19 +52,43 @@ def package_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def sample_model_path():
-    """The bundled rigged figure; any .glb/.gltf dropped in assets/ also works."""
+# The figures that ship with the plugin, in the order the picker shows them.
+# Anything else dropped into assets/ is appended with its own file name.
+BUNDLED = (("female_rigged.glb", "Female body"),
+           ("doll_female.glb", "Female doll - ball joints"))
+
+
+def asset_dir():
     for folder in (os.path.join(package_dir(), "assets"),
                    os.path.normpath(os.path.join(package_dir(), "..", "assets"))):
-        preferred = os.path.join(folder, "female_rigged.glb")
-        if os.path.exists(preferred):
-            return preferred
         if os.path.isdir(folder):
-            found = sorted(f for f in os.listdir(folder)
-                           if f.lower().endswith((".glb", ".gltf")))
-            if found:
-                return os.path.join(folder, found[0])
+            return folder
     return ""
+
+
+def bundled_figures():
+    """[(label, path)] for every figure in assets/, named ones first."""
+    folder = asset_dir()
+    if not folder:
+        return []
+    present = set(f.lower() for f in os.listdir(folder)
+                  if f.lower().endswith((".glb", ".gltf")))
+    out, used = [], set()
+    for filename, label in BUNDLED:
+        if filename.lower() in present:
+            out.append((label, os.path.join(folder, filename)))
+            used.add(filename.lower())
+    for filename in sorted(os.listdir(folder)):
+        if filename.lower().endswith((".glb", ".gltf")) and filename.lower() not in used:
+            pretty = os.path.splitext(filename)[0].replace("_", " ").strip()
+            out.append((pretty[:1].upper() + pretty[1:], os.path.join(folder, filename)))
+    return out
+
+
+def sample_model_path():
+    """The first bundled figure; any .glb/.gltf dropped in assets/ also works."""
+    figures = bundled_figures()
+    return figures[0][1] if figures else ""
 
 
 def _is_identity(mat3, eps=1e-6):
@@ -127,11 +151,41 @@ class Viewport(QtWidgets.QWidget):
             return (0.0, 0.0)
         return ((pos.x() - off[0]) / scale, (pos.y() - off[1]) / scale)
 
+    def _crowded_fingers(self):
+        """Finger dots that would sit on top of their parent's dot.
+
+        A hand holds fifteen joints in a few centimetres, so at the default
+        zoom every dot of a fist lands on the wrist's dot and the hand becomes
+        an unpickable blob.  Those dots are dropped until the view is zoomed in
+        far enough for them to be separate.
+        """
+        scale, _off, _side = self._layout()
+        rig = self.owner.rig
+        hidden = set()
+        if rig is None:
+            return hidden
+        for name, (sx, sy, _depth) in self._screens.items():
+            if not posemod.finger_of(name):
+                continue
+            parents = rig.joint_ancestors(name, 1)
+            if not parents:
+                continue
+            parent = self._screens.get(parents[0])
+            if parent is None:
+                continue
+            gap = ((parent[0] - sx) ** 2 + (parent[1] - sy) ** 2) ** 0.5 * scale
+            if gap < 8.0:
+                hidden.add(name)
+        return hidden
+
     def _handle_at(self, pos):
         scale, off, side = self._layout()
         best = None
         best_key = None
+        hidden = self._crowded_fingers()
         for name, (sx, sy, depth) in self._screens.items():
+            if name in hidden:
+                continue
             wx = off[0] + sx * scale
             wy = off[1] + sy * scale
             d = ((wx - pos.x()) ** 2 + (wy - pos.y()) ** 2) ** 0.5
@@ -166,7 +220,10 @@ class Viewport(QtWidgets.QWidget):
         painter.setRenderHint(Antialiasing, True)
         current = self.owner.current_joint
         locked = self.owner.locked
+        hidden = self._crowded_fingers()
         for name, (sx, sy, _depth) in self._screens.items():
+            if name in hidden and name != current:
+                continue
             wx = off[0] + sx * scale
             wy = off[1] + sy * scale
             if name == current:
@@ -290,16 +347,21 @@ class PoseDocker(DockWidget):
         self.load_btn = QtWidgets.QPushButton("Load .glb")
         self.load_btn.setToolTip("Load a rigged .glb figure")
         self.load_btn.clicked.connect(self.load_file)
-        self.sample_btn = QtWidgets.QPushButton("Sample")
-        self.sample_btn.setToolTip("Load the bundled rigged figure")
-        self.sample_btn.clicked.connect(self.load_sample)
+        self.figure_box = QtWidgets.QComboBox()
+        self.figure_box.setToolTip("Bundled figures")
+        self.figure_box.setMinimumWidth(120)
+        self._figures = bundled_figures()
+        for label, _path in self._figures:
+            self.figure_box.addItem(label)
+        self.figure_box.setEnabled(bool(self._figures))
+        self.figure_box.activated.connect(self._on_figure_chosen)
         self.save_btn = QtWidgets.QPushButton("Save pose")
         self.save_btn.clicked.connect(self.save_pose)
         self.loadpose_btn = QtWidgets.QPushButton("Load pose")
         self.loadpose_btn.clicked.connect(self.open_pose)
         self.undo_btn = QtWidgets.QPushButton("Undo")
         self.undo_btn.clicked.connect(self.undo)
-        for b in (self.load_btn, self.sample_btn, self.save_btn,
+        for b in (self.figure_box, self.load_btn, self.save_btn,
                   self.loadpose_btn, self.undo_btn):
             bar.addWidget(b)
         outer.addLayout(bar)
@@ -551,6 +613,24 @@ class PoseDocker(DockWidget):
             return
         self.load_model(path)
 
+    def _on_figure_chosen(self, index):
+        if 0 <= index < len(self._figures):
+            self.load_model(self._figures[index][1])
+
+    def _sync_figure_box(self, path):
+        """Show the chosen figure in the picker, or nothing for a loaded file."""
+        try:
+            target = os.path.abspath(path)
+        except Exception:
+            return
+        for i, (_label, bundled) in enumerate(self._figures):
+            if os.path.abspath(bundled) == target:
+                if self.figure_box.currentIndex() != i:
+                    self.figure_box.setCurrentIndex(i)
+                return
+        # a file from elsewhere: leave nothing selected rather than mislead
+        self.figure_box.setCurrentIndex(-1)
+
     def load_file(self):
         start = ""
         last = self.store.last_model()
@@ -579,6 +659,7 @@ class PoseDocker(DockWidget):
         self.props = {"height": 1.0, "heads": 0.0}
         self.pan_world = (0.0, 0.0, 0.0)
         self.store.set_last_model(path)
+        self._sync_figure_box(path)
         self._rebuild_joint_tree()
         self._sync_sliders()
         self._loading_ui = True

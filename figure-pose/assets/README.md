@@ -1,8 +1,8 @@
 # Assets
 
-Put a rigged model here (`.glb` or `.gltf`) and press **Sample** in the docker to
-load it. `female_rigged.glb` is preferred if present, otherwise the first
-`.glb` / `.gltf` in this folder is used. You can also just use **Load .glb**.
+Every `.glb` / `.gltf` in this folder shows up in the figure list in the docker's
+toolbar. The two named below get a proper label; anything else added here is
+listed under its file name.
 
 ## What ships here
 
@@ -12,3 +12,13 @@ load it. `female_rigged.glb` is preferred if present, otherwise the first
   bound to the elbow bone), so it tears when an arm is raised. It exists only so
   the docker has something to show on first run - use your own rigged file for
   real work.
+- `doll_female.glb`: the ball-jointed doll, rebuilt from the Sketchfab export
+  `DollF.glb` by `tools/build_doll.py`. 47 joints: the 17 body bones above plus
+  30 finger bones (3 phalanges x 5 digits x 2 hands). Every part of the doll is
+  its own rigid shell bound 100% to one bone - it deforms like a real ball-joint
+  doll, which means it never stretches or smears. The source file had no rig at
+  all, three copies of the doll and an outline shell per part; all of that apart
+  from the standing copy is gone.
+
+The doll came from a user-supplied `DollF.glb` download; check its own licence
+before redistributing the rebuilt file.

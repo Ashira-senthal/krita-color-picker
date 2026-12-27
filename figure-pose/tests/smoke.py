@@ -97,6 +97,72 @@ assert st.get("t") is not None
 st.set_last_model("/tmp/m.glb")
 assert st.last_model() == "/tmp/m.glb"
 
+# --- the re-rigged doll (tools/build_doll.py output) ----------------------
+doll_path = os.path.join(ROOT, "assets", "doll_female.glb")
+if os.path.exists(doll_path):
+    doll_model = glb.load_glb(doll_path)
+    doll = pose.Rig(doll_model)
+    assert len(doll.joint_names) == 47, len(doll.joint_names)
+    assert len(doll.finger_names) == 30, doll.finger_names
+    for side in ("L", "R"):
+        for digit in ("thumb", "index", "middle", "ring", "pinky"):
+            for phalanx in (1, 2, 3):
+                assert "%s.%02d.%s" % (digit, phalanx, side) in doll.node_of
+    # ball-jointed doll: every vertex belongs to exactly one bone
+    skinned = 0
+    for mn in doll_model["mesh_nodes"]:
+        for prim_i in doll_model["meshes_by_index"][mn["mesh_index"]]:
+            prim = doll_model["meshes"][prim_i]
+            for jl, wl in zip(prim["joints"], prim["weights"]):
+                assert abs(sum(wl) - 1.0) < 1e-5, wl
+                assert sum(1 for w in wl if w > 0.0) == 1, wl
+                assert 0 <= jl[0] < len(doll.joint_names)
+                skinned += 1
+    assert skinned == len(doll_model["meshes"][0]["pos"])
+
+    dc, dr = doll.frame(None)
+    dlo, dhi = doll.frame_bounds(None)
+    dview = render.View(dc, dr, 0, 3, 1.0, box=(dlo, dhi))
+    dbuf, dcovered, dscreens = render.render(doll, {}, None, dview, 96)
+    assert dcovered > 0, "the doll rendered nothing"
+    assert len(dscreens) == len(doll.joint_names)
+
+    # a finger bone really moves the fingertip geometry
+    rest, _, _ = skin.build_geometry(doll, {}, None)
+    fist = {}
+    doll.apply_grip(fist, "Fist")
+    bent, _, _ = skin.build_geometry(doll, fist, None)
+    if hasattr(rest, "tolist"):
+        rest_pts, bent_pts = rest.tolist(), bent.tolist()
+    else:
+        rest_pts, bent_pts = rest, bent
+    moved = sum(1 for a, b in zip(rest_pts, bent_pts)
+                if abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) > 1e-4)
+    assert moved > 200, moved
+    # …and the curl goes toward the palm: the doll stands with the palms facing
+    # its thighs, so a fingertip swings inward, toward the body, on both sides
+    rest_w = doll.joint_worlds({}, None)
+    fist_w = doll.joint_worlds(fist, None)
+    assert fist_w["index.03.L"][0] < rest_w["index.03.L"][0] - 0.01, fist_w["index.03.L"]
+    assert fist_w["index.03.R"][0] > rest_w["index.03.R"][0] + 0.01, fist_w["index.03.R"]
+    # every finger closes, not just the index
+    for digit in ("thumb", "index", "middle", "ring", "pinky"):
+        for side in ("L", "R"):
+            bone = "%s.03.%s" % (digit, side)
+            inner = 1.0 if side == "L" else -1.0
+            moved_in = (rest_w[bone][0] - fist_w[bone][0]) * inner
+            assert moved_in > 0.005, (bone, rest_w[bone], fist_w[bone])
+
+    # the doll's fingers stay inside their anatomical range
+    curled = doll.clamp_rotation("index.02.L", linalg.euler_xyz_to_mat3(140, 0, 0))
+    swing, twist = linalg.swing_twist(linalg.mat3_to_quat(curled),
+                                     doll.twist_axis("index.02.L"))
+    assert math.degrees(linalg.quat_angle_axis(swing)[0]) <= 100.0 + 1e-6
+    print("doll: OK  (%d joints, %d finger bones, %d vertices moved by a fist)"
+          % (len(doll.joint_names), len(doll.finger_names), moved))
+else:
+    print("doll: skipped (assets/doll_female.glb missing)")
+
 print("core: OK  (%d joints, %d px covered)" % (len(rig.joint_names), covered))
 
 # --- krita-facing module (stubbed krita, real Qt) -------------------------
@@ -127,9 +193,42 @@ sys.modules["krita"] = m
 
 from figure_pose import docker  # noqa: E402
 
+figures = docker.bundled_figures()
+assert figures, "the bundled figures are not found"
+assert all(os.path.exists(path) for _label, path in figures)
+print("figures: OK  (%s)" % ", ".join(label for label, _p in figures))
+
 # Construction needs a QApplication; this environment can't create one
 # (offscreen platform unavailable), so we only verify the module imports and
 # exposes its constants here. In Krita the docker is constructed normally.
 print("docker: import OK (construction not testable headless here)")
+
+# The viewport declines to draw a finger dot that lands on its parent's dot.
+# Exercise that rule on a real doll frame without constructing the widget.
+if os.path.exists(doll_path):
+    class _Owner(object):
+        pass
+
+    owner = _Owner()
+    owner.rig = doll
+    owner.current_joint = None
+    owner.locked = set()
+    port = docker.Viewport.__new__(docker.Viewport)
+    port.owner = owner
+    port._size = 400
+    port.width = lambda: 400
+    port.height = lambda: 400
+
+    _b, _c, shots = render.render(doll, {}, None, dview, 400)
+    port._screens = shots
+    crowded = port._crowded_fingers()
+    assert 0 < len(crowded) < 30, len(crowded)
+
+    zoomed = render.View(dc, dr, 0, 3, 6.0, box=(dlo, dhi))
+    _b, _c, shots = render.render(doll, {}, None, zoomed, 400)
+    port._screens = shots
+    assert port._crowded_fingers() == set(), "zoom must separate the fingers"
+    print("hands: OK  (%d finger dots hidden at 1x, none when zoomed in)"
+          % len(crowded))
 
 print("ALL SMOKE TESTS PASSED")

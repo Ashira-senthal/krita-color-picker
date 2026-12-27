@@ -13,7 +13,7 @@ No external dependencies: pure Python, runs on Krita 5 (PyQt5) and Krita 6
    - Windows: `%APPDATA%\\krita\\pykrita\\`
    - macOS: `~/Library/Application Support/krita/pykrita/`
 2. Restart Krita, then enable **3D Figure Pose** under Settings > Dockers.
-3. Click **Sample** to load the bundled figure, or **Load .glb**.
+3. Pick a figure from the list in the toolbar, or press **Load .glb**.
 
 ## Loading a rig
 Any rigged `.glb` or `.gltf` works (embedded or side-car buffers, one or more
@@ -21,17 +21,25 @@ skins). Two ways in:
 
 - **Load .glb** and pick the file. The dialog remembers the last folder, and
 the last opened model is reloaded automatically next time.
-- Drop it into `assets/` and press **Sample**. `female_rigged.glb` is preferred;
-otherwise the first `.glb` / `.gltf` in that folder is used.
+- Drop it into `assets/` and it appears in the figure list in the toolbar
+(anything that is not one of the bundled figures is listed by file name).
+
+### Bundled figures
+
+| figure | joints | notes |
+|---|---|---|
+| **Female body** (`female_rigged.glb`) | 17 | auto-rigged base mesh; its weights are broken (thigh vertices follow the elbow), so a raised arm tears it |
+| **Female doll - ball joints** (`doll_female.glb`) | 47 | the ball-jointed doll: real doll joints plus 30 finger bones. Every part is rigidly bound to one bone, so it cannot smear or stretch |
+
+Both figures are placeholders so the docker has something to show; your own
+rigged file will work too.
 
 Joint names do not need a particular convention: `hand.L`, `Hand_L`,
 `mixamorig:LeftHand` and `J_Bip_L_Hand` are all understood, and are grouped,
 mirrored and (for fingers) curled accordingly.
 
-Deformation quality comes from the rig's own skin weights. The bundled figure's
-auto-rig is broken - its thigh vertices are bound to the elbow - so it tears when
-an arm moves. It is a placeholder; a rig that deforms cleanly in Blender or CSP
-will deform cleanly here too.
+Deformation quality comes from the rig's own skin weights: a rig that deforms
+cleanly in Blender or CSP will deform cleanly here too.
 
 ## Posing
 - Drag a white dot to pose. The drag only turns bones inside the limb you
@@ -50,9 +58,10 @@ use it as a pivot.
 - **Mirror L<->R** mirrors the pose across the body.
 
 ## Hands
-The bundled figure has no finger bones, so grip presets need a rig that
-includes fingers (see `has_fingers`). When present, the Hands tab offers
-Open / Relax / Fist / Point / Pinch presets and a curl slider.
+Grip presets need a rig with finger bones. When the loaded figure has them
+(the doll does, 3 bones x 5 digits x 2 hands), the Hands tab offers
+Open / Relax / Fist / Point / Pinch presets and a curl slider. The finger bones
+are built so that a positive curl closes the hand toward its palm.
 
 ## Performance
 All the vertex maths and the rasteriser use numpy when Krita's Python has it,
@@ -76,7 +85,8 @@ triangle budget as a 20k one. Releasing the joint re-renders with a finer copy
 
 | model | drag frame | settled frame |
 |---|---|---|
-| bundled, 5.2k tris | ~13 ms | ~40 ms |
+| bundled body, 5.2k tris | ~13 ms | ~40 ms |
+| bundled doll, 158k tris | ~12 ms | ~42 ms |
 | 108k-triangle rig | ~10 ms | ~31 ms |
 
 An export at 1024 px from the 108k mesh takes ~0.3 s, and the preview copies
@@ -102,6 +112,17 @@ the body proportions.
 - Choose size and style (Shaded / Silhouette), layer name.
 - **Send to layer** replaces or adds the named layer, centred on the canvas.
 - **New document + send** creates an RGBA/U8 document first.
+
+## Rebuilding the doll
+`assets/doll_female.glb` is generated, not hand-made. The source (`DollF.glb`)
+holds three copies of the doll - standing, posed and an exploded parts kit -
+with every part as its own object and no skin at all. The tool keeps the
+standing copy, drops the other two and every outline shell, rebuilds the
+skeleton from the doll's ball joints, adds the finger chains, fixes the winding
+(which the source gets wrong on whole patches of faces), and writes one mesh
+rigidly bound to the bones:
+
+    python3 tools/build_doll.py /path/to/DollF.glb -o assets/doll_female.glb
 
 ## Saving poses
 Poses (including camera and body) are stored as JSON in
