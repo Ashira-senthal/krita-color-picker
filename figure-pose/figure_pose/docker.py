@@ -49,7 +49,9 @@ GRIP_NAMES = ("Open", "Relax", "Fist", "Point", "Pinch")
 
 
 def package_dir():
-    return os.path.dirname(os.path.abspath(__file__))
+    # Resolve symlinks so assets/ (a sibling of this module's real location)
+    # is found even when the plugin is installed via a symlink in pykrita/.
+    return os.path.dirname(os.path.realpath(__file__))
 
 
 # The figures that ship with the plugin, in the order the picker shows them.
