@@ -34,9 +34,10 @@ one of the named ones is listed by file name).
 |---|---|---|
 | **Female body** (`female_rigged.glb`) | 17 | auto-rigged base mesh; its weights are broken (thigh vertices follow the elbow), so a raised arm tears it |
 | **Female doll - ball joints** (`doll_female.glb`) | 47 | the ball-jointed doll: real doll joints plus 30 finger bones. Every part is rigidly bound to one bone, so it cannot smear or stretch |
+| **Mira rigged** (`mira_rigged.glb`) | 49 | smooth-skinned anime base body with finger bones; CC BY 4.0 by GreyWax, see `assets/README.md` |
 
-Both figures are placeholders so the docker has something to show; your own
-rigged file will work too.
+The two female figures are placeholders so the docker has something to show;
+use Mira or your own rigged file for real work.
 
 Joint names do not need a particular convention: `hand.L`, `Hand_L`,
 `mixamorig:LeftHand` and `J_Bip_L_Hand` are all understood, and are grouped,

@@ -19,6 +19,13 @@ listed under its file name.
   doll, which means it never stretches or smears. The source file had no rig at
   all, three copies of the doll and an outline shell per part; all of that apart
   from the standing copy is gone.
+- `mira_rigged.glb`: "Anime sculpt Base Body" by
+  [GreyWax](https://sketchfab.com/GreyWax), from
+  [Sketchfab](https://sketchfab.com/3d-models/anime-sculpt-base-body-903f26d05a784b6a9a29f8245806254a),
+  licensed [CC BY 4.0](http://creativecommons.org/licenses/by/4.0/). Changes:
+  rescaled, decimated to 40k triangles, rigged and skinned (49 joints,
+  including fingers). This file stays under CC BY 4.0, not the repo's
+  personal-use licence.
 
 The doll came from a user-supplied `DollF.glb` download; check its own licence
 before redistributing the rebuilt file.
