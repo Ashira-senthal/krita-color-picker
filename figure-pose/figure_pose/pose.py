@@ -353,18 +353,9 @@ class Rig(object):
         if not self.skins:
             return []
         skin = self.skins[skin_index]
-        # Use the inverse of the node's bind world transform rather than the
-        # glb's inverseBindMatrices.  Some exporters (Blender/Sketchfab) compute
-        # the IBM in a different coordinate space (e.g. without scene-root
-        # transforms), which makes M_joint * IBM != I in the bind pose and
-        # distorts the mesh.  inv(bind_global) is always consistent with the
-        # node hierarchy the Rig poses, so the bind pose is identity and posing
-        # works correctly.  For well-formed glTF files where IBM == inv(bind),
-        # the result is identical.
-        return [linalg.affine12(linalg.mul4(
-                    globals_[node],
-                    linalg.inv4(self.bind_global.get(node, linalg.IDENTITY4))))
-                for node in skin["joints"]]
+        ibms = self._skin_ibm[skin_index]
+        return [linalg.affine12(linalg.mul4(globals_[node], ibm))
+                for node, ibm in zip(skin["joints"], ibms)]
 
     def _frame_data(self, props=None):
         """(center, radius, lo, hi) of the rest-pose figure; cached per props.

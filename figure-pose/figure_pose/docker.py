@@ -55,8 +55,7 @@ def package_dir():
 # The figures that ship with the plugin, in the order the picker shows them.
 # Anything else dropped into assets/ is appended with its own file name.
 BUNDLED = (("female_rigged.glb", "Female body"),
-           ("doll_female.glb", "Female doll - ball joints"),
-           ("doll_slimer.glb", "Female doll - slimmer"))
+           ("doll_female.glb", "Female doll - ball joints"))
 
 
 def asset_dir():
